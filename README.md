@@ -2,16 +2,15 @@
 
 **Deterministic virtual clock + policy-driven scheduler for replayable Go workflows**
 
-<center>
-<img src="https://cdn.jsdelivr.net/gh/adm/slackline@main/docs/logo.png" alt="slackline logo" width="300"/>
-</center>
+<p align="center"><img src="https://cdn.jsdelivr.net/gh/elcoosp/slackline@main/docs/logo.png" alt="slackline logo" width="300"/>
+</p>
 
 <p>
 <strong>slackline</strong> — A Go library for deterministic simulation of model provider pipelines with virtual clocks, policy-driven routing decisions, and rate-limited provider calls. Build replayable, testable workflows that simulate realtime/batch processing with price distributions, latency quantiles, and failure injection.
 </p>
 
 <p>
-<a href="https://github.com/adm/slackline/actions"><img src="https://img.shields.io/github/actions/workflow/adm/slackline/ci.yml?style=flat-square&label=build" alt="Build status"/></a>
+<a href="https://github.com/elcoosp/slackline/actions"><img src="https://img.shields.io/github/actions/workflow/elcoosp/slackline/ci.yml?style=flat-square&label=build" alt="Build status"/></a>
 <a href="https://go.dev/doc/go-modules"><img src="https://img.shields.io/badge/go-1.27.5-orange?style=flat-square" alt="Go version"/></a>
 </p>
 
@@ -73,16 +72,15 @@ Policy decision: Mode=Batch, Reason=deferrable, budget exceeds batch quantile
 ```
 
 
-<center>
-<img src="https://cdn.jsdelivr.net/gh/adm/slackline@main/docs/logo.png" alt="slackline logo" width="300"/>
-</center>
+<p align="center"><img src="https://cdn.jsdelivr.net/gh/elcoosp/slackline@main/docs/logo.png" alt="slackline logo" width="300"/>
+</p>
 
 <p>
 <strong>slackline</strong> — A Go library for deterministic simulation of model provider pipelines with virtual clocks, policy-driven routing decisions, and rate-limited provider calls. Build replayable, testable workflows that simulate realtime/batch processing with price distributions, latency quantiles, and failure injection.
 </p>
 
 <p>
-<a href="https://github.com/adm/slackline/actions"><img src="https://img.shields.io/github/actions/workflow/adm/slackline/ci.yml?style=flat-square&label=build" alt="Build status"/></a>
+<a href="https://github.com/elcoosp/slackline/actions"><img src="https://img.shields.io/github/actions/workflow/elcoosp/slackline/ci.yml?style=flat-square&label=build" alt="Build status"/></a>
 <a href="https://go.dev/doc/go-modules"><img src="https://img.shields.io/badge/go-1.27.5-orange?style=flat-square" alt="Go version"/></a>
 </p>
 
@@ -91,7 +89,7 @@ Policy decision: Mode=Batch, Reason=deferrable, budget exceeds batch quantile
 ## Quickstart
 
 ```bash
-go get github.com/adm/slackline
+go get github.com/elcoosp/slackline
 ```
 
 ```go
