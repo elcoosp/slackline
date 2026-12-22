@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: 'go modules'
+
+      - name: Install dependencies
+        run: go mod download
+
+      - name: Vet code
+        run: go vet ./...
+
+      - name: Test policy package
+        run: go test -v ./internal/policy/
+
+      - name: Test provider package
+        run: go test -v ./internal/provider/
+
+      - name: Test types package
+        run: go test -v ./internal/types/
+
+      - name: Test scheduler package
+        run: go test -v ./internal/scheduler/
+
+      - name: Test recovery package
+        run: go test -v ./internal/recovery/
+
+      - name: Build binary
+        run: go build -buildvcs=false ./cmd/slackline/
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-coverage
+          path: ./...
+          retention-days: 30

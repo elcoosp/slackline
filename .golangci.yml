@@ -1,0 +1,23 @@
+run:
+  timeout: 5m
+
+linters:
+  disable-all:
+    except:
+      - golint
+      - gofmt
+      - gosec
+      - errcheck
+      - bodycheck
+      - contextcheck
+      - nilnil
+      - exhaustruct
+      - gocritic
+      - wastedassign
+
+linters-settings:
+  gosec:
+    enabled: true
+
+issues:
+  exclude-use-default: false
