@@ -67,83 +67,10 @@ decision := p.Decide(now, types.Task{
 ```
 
 **Output:**
+
 ```
 Policy decision: Mode=Batch, Reason=deferrable, budget exceeds batch quantile
 ```
-
-
-<p align="center"><img src="https://cdn.jsdelivr.net/gh/elcoosp/slackline@main/docs/logo.png" alt="slackline logo" width="300"/>
-</p>
-
-<p>
-<strong>slackline</strong> — A Go library for deterministic simulation of model provider pipelines with virtual clocks, policy-driven routing decisions, and rate-limited provider calls. Build replayable, testable workflows that simulate realtime/batch processing with price distributions, latency quantiles, and failure injection.
-</p>
-
-<p>
-<a href="https://github.com/elcoosp/slackline/actions"><img src="https://img.shields.io/github/actions/workflow/elcoosp/slackline/ci.yml?style=flat-square&label=build" alt="Build status"/></a>
-<a href="https://go.dev/doc/go-modules"><img src="https://img.shields.io/badge/go-1.27.5-orange?style=flat-square" alt="Go version"/></a>
-</p>
-
----
-
-## Quickstart
-
-```bash
-go get github.com/elcoosp/slackline
-```
-
-```go
-import (
-    "slackline/internal/clock"
-    "slackline/internal/policy"
-    "slackline/internal/types"
-    "slackline/internal/provider"
-)
-
-// Initialize deterministic clock
-now := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-c := clock.MakeClock(now)
-
-// Create default policy
-p := policy.Default()
-
-// Create simulated provider with rate limiting, price/latency distributions
-provider := provider.NewSimulatedProvider(
-    "openai-realtime",
-    types.Realtime,
-    []struct{ Fraction float64; Price float64 }{
-        {Fraction: 0.5, Price: 0.01},
-        {Fraction: 1.0, Price: 0.05},
-    },
-    []struct{ Fraction float64; Duration time.Duration }{
-        {Fraction: 0.5, Duration: 10 * time.Millisecond},
-        {Fraction: 1.0, Duration: 100 * time.Millisecond},
-    },
-    failureChance: 0.05,
-    rateLimit: 100,
-)
-
-// Advance clock and make policy decision
-c.Advance(100 * time.Millisecond)
-decision := p.Decide(now, types.Task{
-    ID:            "task-001",
-    Deadline:      now.Add(2 * time.Second),
-    ExpectedSteps: 3,
-}, types.Call{
-    TaskID:        "task-001",
-    Step:          1,
-    Deferrable:    true,
-}, types.Estimates{
-    RealtimeQ: 50 * time.Millisecond,
-    BatchQ:    500 * time.Millisecond,
-    Healthy:   true,
-})
-```
-
-```text
-Policy decision: Mode=Batch, Reason=deferrable, budget exceeds batch quantile
-```
-
 ## Features
 
 - **Deterministic virtual clock** (`internal/clock`) — `MakeClock`, `Now`, `Advance` for replayable simulations with controlled time progression
@@ -224,16 +151,19 @@ if err != nil {
 The system supports two execution modes with distinct trade-offs:
 
 **Realtime Mode** (`types.Realtime`):
+
 - **Pros**: Lowest latency, immediate processing, best for interactive workflows
 - **Cons**: Higher cost per operation, requires healthy provider, stricter deadlines
 - **Use case**: User-facing interactions, immediate responses needed
 
 **Batch Mode** (`types.Batch`):
+
 - **Pros**: Lower cost, more resilient to provider issues, higher throughput
 - **Cons**: Higher latency, delayed processing, not suitable for interactive use
 - **Use case**: Background processing, report generation, cost optimization
 
 **Decision Routing**: The default policy routes calls to realtime mode when:
+
 - The call is marked as `Deferrable: false`
 - The realtime quantile budget is sufficient
 - The provider is healthy (`Estimates.Healthy: true`)
@@ -243,6 +173,7 @@ Otherwise, calls default to batch mode. The `Decision.Reason` field documents th
 ### Failure Injection Trade-offs
 
 Chaos testing (L13) validates that the system degrades gracefully under:
+
 - **Provider brownout**: System sheds non-critical calls while preserving critical paths
 - **Clock jumps**: Decisions remain valid with adjusted timestamps
 - **Full disk**: Journal gracefully stops recording new entries without crashing
@@ -252,6 +183,7 @@ The 95% pass threshold ensures reliable operation while allowing for transient f
 ### Cost vs Latency Trade-off
 
 The `Estimates` struct quantifies this trade-off:
+
 - `RealtimeQ`: Target latency quantile for realtime mode (e.g., 50ms)
 - `BatchQ`: Target latency quantile for batch mode (e.g., 500ms)
 - `Healthy`: Provider health status affecting mode selection
