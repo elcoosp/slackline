@@ -80,30 +80,6 @@ Policy decision: Mode=Batch, Reason=deferrable, budget exceeds batch quantile
 - **Scheduler** (`internal/scheduler`) — Policy-driven routing with `DecideAndRoute()` method
 - **Unit test coverage** — 5 tests in `internal/policy/default_test.go` covering realtime, deferrable batch, deadline exceeded, and insufficient budget scenarios
 
-## Architecture
-
-```mermaid
-flowchart LR
-    subgraph Scheduler
-        direction TB
-        SD[Scheduler] --> PD[Policy: defaultPolicy]
-        PD --> TD[Decide(now, task, call, estimates)]
-        TD --> RD[Route to provider]
-    end
-    subgraph Provider
-        direction TB
-        PD2[simulatedProvider] --> RL[Rate limiter: token bucket]
-        RL --> FL[Failure injection: seed 42]
-        FL --> SL[Sample price/latency]
-        SL --> DC[Decision: Mode + Reason]
-    end
-    subgraph Clock
-        direction TB
-        CK[MakeClock] --> NOW[Now()]
-        NOW --> ADV[Advance(d)]
-    end
-```
-
 ## Usage
 
 ### Basic policy decision
