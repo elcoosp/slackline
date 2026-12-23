@@ -118,7 +118,7 @@ if err != nil {
 ## Status
 
 > [!NOTE]
-> Stable since initial release. Code audited and verified. Go 1.27.5 compatible. Full unit test coverage.
+> Early-stage and experimental (pre-1.0). The core packages are implemented, with unit tests currently in `internal/policy`; broader test coverage is in progress. Built and tested with Go 1.27.5.
 
 ## Trade-offs
 
