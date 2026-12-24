@@ -1,16 +1,51 @@
+// Package policy implements the pure scheduling decision function shared by the
+// live path and the simulator.
 package policy
 
 import (
-	"github.com/elcoosp/slackline/internal/types"
 	"time"
+
+	"github.com/elcoosp/slackline/internal/types"
 )
 
-// defaultPolicy implements the scheduling decision logic described in the architecture.
-type defaultPolicy struct{}
+// DefaultMargin is the conservative safety margin added to latency quantiles
+// when deciding whether a mode fits in the per-step budget.
+const DefaultMargin = 10 * time.Millisecond
 
-// New creates a new default policy instance.
-func New() types.Policy {
-	return &defaultPolicy{}
+// Config tunes the policy.
+type Config struct {
+	// Margin is added to latency quantiles before comparing them with budget.
+	// Zero means DefaultMargin.
+	Margin time.Duration
+}
+
+// Option customises a policy.
+type Option func(*Config)
+
+// WithMargin sets the safety margin.
+func WithMargin(d time.Duration) Option {
+	return func(c *Config) { c.Margin = d }
+}
+
+type defaultPolicy struct {
+	margin time.Duration
+}
+
+// New creates a default policy. DefaultMargin is used unless WithMargin is given.
+func New(opts ...Option) types.Policy {
+	cfg := Config{}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	return NewWithConfig(cfg)
+}
+
+// NewWithConfig creates a policy from cfg.
+func NewWithConfig(cfg Config) types.Policy {
+	if cfg.Margin == 0 {
+		cfg.Margin = DefaultMargin
+	}
+	return &defaultPolicy{margin: cfg.Margin}
 }
 
 // Default returns the default policy instance used throughout the application.
@@ -18,35 +53,33 @@ func Default() types.Policy {
 	return New()
 }
 
-// Decide implements the scheduling decision logic:
+// Decide implements the scheduling decision:
 //
 //	remaining = task.deadline - now
 //	steps_left = max(1, expected_steps - step)
 //	budget = remaining / steps_left
-//	if deferrable and budget > BatchQ + margin: Batch, rescue at now + budget - RealtimeQ - margin
+//	if deferrable and budget > BatchQ + margin: Batch, rescue at now + budget - RealtimeQ - margin (clamped to >= now)
+//	elif !Healthy: Realtime if remaining >= RealtimeQ + margin, else Reject
 //	elif budget >= RealtimeQ: Realtime
-//	else: Realtime if the task can still finish, else reject/degrade
+//	elif remaining >= RealtimeQ: Realtime (task can still finish)
+//	else: Reject
 func (p *defaultPolicy) Decide(now time.Time, t types.Task, c types.Call, est types.Estimates) types.Decision {
 	remaining := t.Deadline.Sub(now)
 	if remaining <= 0 {
-		// Deadline exceeded, must use best-effort mode
-		return types.Decision{
-			Mode:   types.Realtime,
-			Reason: "deadline exceeded",
+		return types.Decision{Mode: types.Reject, Reason: "deadline exceeded"}
+	}
+
+	stepsLeft := t.ExpectedSteps - c.Step
+	if stepsLeft < 1 {
+		stepsLeft = 1
+	}
+	budget := remaining / time.Duration(stepsLeft)
+
+	if c.Deferrable && est.BatchQ+p.margin < budget {
+		rescueAt := now.Add(budget - est.RealtimeQ - p.margin)
+		if rescueAt.Before(now) {
+			rescueAt = now
 		}
-	}
-
-	steps_left := int(float64(t.ExpectedSteps) - float64(c.Step))
-	if steps_left < 1 {
-		steps_left = 1
-	}
-	budget := remaining / time.Duration(steps_left)
-
-	margin := 10 * time.Millisecond // conservative margin for scheduling
-
-	if c.Deferrable && budget > est.BatchQ+margin {
-		// Deferrable work can go batch if budget exceeds batch quantile + margin
-		rescueAt := now.Add(budget - est.RealtimeQ - margin)
 		return types.Decision{
 			Mode:     types.Batch,
 			RescueAt: rescueAt,
@@ -54,26 +87,36 @@ func (p *defaultPolicy) Decide(now time.Time, t types.Task, c types.Call, est ty
 		}
 	}
 
+	if !est.Healthy {
+		if remaining >= est.RealtimeQ+p.margin {
+			return types.Decision{
+				Mode:   types.Realtime,
+				Reason: "provider unhealthy: best-effort realtime, task can still finish",
+			}
+		}
+		return types.Decision{
+			Mode:   types.Reject,
+			Reason: "provider unhealthy and deadline too tight",
+		}
+	}
+
 	if budget >= est.RealtimeQ {
-		// Enough budget for realtime
 		return types.Decision{
 			Mode:   types.Realtime,
 			Reason: "budget sufficient for realtime",
 		}
 	}
 
-	// Insufficient budget; if there's any time left, try realtime, else degrade
-	if remaining > est.RealtimeQ {
+	if remaining >= est.RealtimeQ {
 		return types.Decision{
 			Mode:   types.Realtime,
 			Reason: "insufficient budget but task can still finish",
 		}
 	}
 
-	// Give up - reject/degrade
 	return types.Decision{
-		Mode:   types.Realtime,
-		Reason: "deadline too tight, degrade",
+		Mode:   types.Reject,
+		Reason: "deadline too tight",
 	}
 }
 

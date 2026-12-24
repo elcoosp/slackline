@@ -73,12 +73,18 @@
     },
     {
       "id": "SL-P1-03",
-      "status": "planned",
+      "status": "done",
       "gate": "G1",
       "deps": [
         "SL-P1-02"
       ],
-      "evidence": null
+      "evidence": [
+        "Policy consults Estimates.Healthy; explicit Decision.Mode Reject represented by types.Reject",
+        "RescueAt clamped to \u003e= now; margin configurable via policy.WithMargin (default 10ms)",
+        "no float round-trip for steps_left",
+        "TestGoldenDecisions: 27 hand-computed cases (past deadline, tight/loose, unhealthy, estimate error, margin, clamp)",
+        "TestGoldenTimeline: hand-computed 3-step timeline"
+      ]
     },
     {
       "id": "SL-P1-04",

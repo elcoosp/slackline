@@ -90,8 +90,8 @@ func TestDefaultPolicy_Decide_DeadlineExceeded(t *testing.T) {
 		Healthy:   true,
 	})
 
-	if decision.Mode != types.Realtime {
-		t.Errorf("Expected Realtime mode when deadline exceeded, got %v", decision.Mode)
+	if decision.Mode != types.Reject {
+		t.Errorf("Expected Reject mode when deadline exceeded, got %v", decision.Mode)
 	}
 	if decision.Reason != "deadline exceeded" {
 		t.Errorf("Expected 'deadline exceeded' reason, got %s", decision.Reason)
@@ -121,8 +121,8 @@ func TestDefaultPolicy_Decide_InsufficientBudget(t *testing.T) {
 		Healthy:   true,
 	})
 
-	// With very tight deadline, should degrade
-	if decision.Mode != types.Realtime {
-		t.Errorf("Expected Realtime mode even with tight deadline, got %v", decision.Mode)
+	// With a very tight deadline the policy rejects instead of silently degrading.
+	if decision.Mode != types.Reject {
+		t.Errorf("Expected Reject mode with tight deadline, got %v", decision.Mode)
 	}
 }
