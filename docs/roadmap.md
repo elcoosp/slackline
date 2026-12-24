@@ -1,3 +1,6 @@
+> Superseded by the milestone ratchet in `milestones/` and `docs/STATUS.md`.
+> Kept as the original scope statement.
+
 # Slackline: Roadmap (15 days)
 
 Cards are sequential: each depends on the one before it.
