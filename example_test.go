@@ -17,25 +17,19 @@ func Example() {
 	c := clock.NewVirtual(now)
 	p := policy.New()
 
-	prov := provider.NewSimulatedProvider(
-		"openai-realtime",
-		types.Realtime,
-		[]struct {
-			Fraction float64
-			Price    float64
-		}{{Fraction: 0.5, Price: 0.01}, {Fraction: 1.0, Price: 0.05}},
-		[]struct {
-			Fraction float64
-			Duration time.Duration
-		}{{Fraction: 0.5, Duration: 10 * time.Millisecond}, {Fraction: 1.0, Duration: 100 * time.Millisecond}},
-		0.05,
-		100,
-	)
+	prov, err := provider.NewSimulated(provider.Config{
+		Name:      "openai-realtime",
+		Mode:      types.Realtime,
+		Prices:    []provider.PricePoint{{Fraction: 0.5, Price: 0.01}, {Fraction: 1.0, Price: 0.05}},
+		Latencies: []provider.LatencyPoint{{Fraction: 0.5, Duration: 10 * time.Millisecond}, {Fraction: 1.0, Duration: 100 * time.Millisecond}},
+		Seed:      7,
+	}, c)
+	if err != nil {
+		panic(err)
+	}
 	defer prov.Close()
 
 	c.Advance(100 * time.Millisecond)
-	_ = p
-	_ = prov
 	decision := p.Decide(c.Now(), types.Task{
 		ID:            "task-001",
 		Deadline:      now.Add(2 * time.Second),

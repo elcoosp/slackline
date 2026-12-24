@@ -57,12 +57,19 @@
     },
     {
       "id": "SL-P1-02",
-      "status": "planned",
+      "status": "done",
       "gate": "G1",
       "deps": [
         "SL-P1-01"
       ],
-      "evidence": null
+      "evidence": [
+        "inverse-CDF sampling honoring Fraction; config validation rejects non-monotone fractions and last != 1.0",
+        "per-instance seeded rng (default seed 1, never global source)",
+        "token bucket with separate burst and tokens refilled from injected clock; rateLimit=0 = unlimited, no panic",
+        "latency = clock.Sleep on virtual clock; CallResult{ProviderID, IdempotencyKey, Cost, Latency, StartedAt, FinishedAt}",
+        "cost ledger keyed by IdempotencyKey accumulates duplicate charges; failed/cancelled calls not charged",
+        "go test -race ./internal/provider/ green (distribution, bucket refill, ledger, ctx deadline/cancel)"
+      ]
     },
     {
       "id": "SL-P1-03",

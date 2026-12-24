@@ -77,7 +77,7 @@ func (g *Gateway) HandleDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dec, err := g.provider.Call(g.clock, req.Call)
+	res, err := g.provider.Call(r.Context(), req.Call)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Slackline-Mode", decision.Mode.String())
@@ -90,7 +90,7 @@ func (g *Gateway) HandleDecide(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Slackline-Mode", decision.Mode.String())
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"decision": explain,
-		"provider": dec,
+		"result":   res,
 	})
 }
 
@@ -111,7 +111,7 @@ func (g *Gateway) HandleDispatch(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body.Close()
 
-	dec, err := g.provider.Call(g.clock, req.Call)
+	res, err := g.provider.Call(r.Context(), req.Call)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -119,5 +119,5 @@ func (g *Gateway) HandleDispatch(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]types.Decision{"decision": dec})
+	_ = json.NewEncoder(w).Encode(map[string]provider.CallResult{"result": res})
 }
