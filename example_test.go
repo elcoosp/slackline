@@ -14,7 +14,7 @@ import (
 // more budget than the batch latency quantile, so it is deferred.
 func Example() {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	c := clock.MakeClock(now)
+	c := clock.NewVirtual(now)
 	p := policy.New()
 
 	prov := provider.NewSimulatedProvider(

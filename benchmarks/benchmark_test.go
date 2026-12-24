@@ -15,7 +15,7 @@ import (
 func BenchmarkDefaultPolicy_Decide(b *testing.B) {
 	rand.Seed(42) //nolint:gosec
 	now := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	c := clock.MakeClock(now)
+	c := clock.NewVirtual(now)
 	p := policy.Default()
 
 	task := types.Task{
@@ -45,7 +45,7 @@ func BenchmarkDefaultPolicy_Decide(b *testing.B) {
 func BenchmarkPolicyReplay(b *testing.B) {
 	rand.Seed(42) //nolint:gosec
 	now := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	c := clock.MakeClock(now)
+	c := clock.NewVirtual(now)
 	p := policy.Default()
 
 	task := types.Task{

@@ -4,6 +4,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/elcoosp/slackline/internal/clock"
 	"github.com/elcoosp/slackline/internal/types"
 )
 
@@ -11,21 +12,24 @@ import (
 // It controls the rate at which calls can be accepted from a given tenant.
 type TokenBucket struct {
 	mu         sync.Mutex
-	rate       float64   // tokens per second
-	capacity   float64   // maximum tokens stored
-	tokens     float64   // current tokens
-	lastRefill time.Time // last time tokens were refilled
-	tenantID   string    // tenant identifier
+	rate       float64     // tokens per second
+	capacity   float64     // maximum tokens stored
+	tokens     float64     // current tokens
+	lastRefill time.Time   // last time tokens were refilled
+	tenantID   string      // tenant identifier
+	clock      clock.Clock // injected time source
 }
 
 // NewTokenBucket creates a new token bucket for the given tenant with the specified rate and capacity.
 func NewTokenBucket(tenantID string, rate float64, capacity float64) *TokenBucket {
+	c := clock.NewReal()
 	return &TokenBucket{
 		tenantID:   tenantID,
 		rate:       rate,
 		capacity:   capacity,
 		tokens:     capacity,
-		lastRefill: time.Now(),
+		lastRefill: c.Now(),
+		clock:      c,
 	}
 }
 
@@ -36,7 +40,7 @@ func (tb *TokenBucket) Allow() bool {
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
 
-	now := time.Now()
+	now := tb.clock.Now()
 	elapsed := now.Sub(tb.lastRefill).Seconds()
 
 	// Refill tokens based on elapsed time

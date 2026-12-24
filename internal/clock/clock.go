@@ -1,32 +1,22 @@
+// Package clock provides the time abstraction used by every simulated
+// component. Virtual time is driven by an event queue; the real adapter is the
+// only file allowed to call the time package's wall-clock functions.
 package clock
 
 import "time"
 
-// MakeClock creates a deterministic clock set to the given time.
-// The clock can be advanced in controlled steps for deterministic replay.
-func MakeClock(t time.Time) Clock {
-	return Clock{now: t}
-}
-
-// Clock is a deterministic clock that can be advanced in controlled steps.
-// It wraps time.Time and provides deterministic "now" for testing/simulation.
-type Clock struct {
-	now time.Time
-}
-
-// Now returns the current time as seen by the clock.
-func (c Clock) Now() time.Time {
-	return c.now
-}
-
-// Advance advances the clock by the given duration.
-func (c *Clock) Advance(d time.Duration) {
-	c.now = c.now.Add(d)
-}
-
-// Caller is an interface for the virtual clock, used by providers and schedulers.
-// It provides a Now() method for getting the current time in a deterministic simulation.
-type Caller interface {
+// Clock is the time source injected everywhere. All simulation code must use
+// Now/After/NewTimer/Sleep instead of the time package directly.
+type Clock interface {
 	Now() time.Time
-	Advance(d time.Duration)
+	After(d time.Duration) <-chan time.Time
+	NewTimer(d time.Duration) Timer
+	Sleep(d time.Duration)
+}
+
+// Timer is a single-shot timer driven by a Clock.
+type Timer interface {
+	C() <-chan time.Time
+	Stop() bool
+	Reset(d time.Duration) bool
 }

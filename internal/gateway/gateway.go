@@ -23,13 +23,13 @@ type DecisionExplain struct {
 type Gateway struct {
 	policy    types.Policy
 	provider  provider.Provider
-	clock     clock.Caller
+	clock     clock.Clock
 	estimates types.Estimates
 	now       time.Time
 }
 
 // New creates a new Gateway with the given policy, provider, clock, estimates and reference time.
-func New(p types.Policy, prov provider.Provider, c clock.Caller, estimates types.Estimates, now time.Time) *Gateway {
+func New(p types.Policy, prov provider.Provider, c clock.Clock, estimates types.Estimates, now time.Time) *Gateway {
 	return &Gateway{
 		policy:    p,
 		provider:  prov,

@@ -17,23 +17,24 @@ import (
 type ChaosTestRunner struct {
 	journal   *journal.Journal
 	policy    types.Policy
-	clock     clock.Caller
+	clock     *clock.Virtual
 	estimates types.Estimates
+	rng       *rand.Rand
 }
 
 // NewChaosTestRunner creates a new ChaosTestRunner.
-func NewChaosTestRunner(j *journal.Journal, p types.Policy, c clock.Caller, e types.Estimates) *ChaosTestRunner {
+func NewChaosTestRunner(j *journal.Journal, p types.Policy, c *clock.Virtual, e types.Estimates) *ChaosTestRunner {
 	return &ChaosTestRunner{
 		journal:   j,
 		policy:    p,
 		clock:     c,
 		estimates: e,
+		rng:       rand.New(rand.NewSource(1)),
 	}
 }
 
 // ProviderBrownout tests that invariants hold when a provider returns errors.
 func (c *ChaosTestRunner) ProviderBrownout(iterations int, failureRate float64) (bool, error) {
-	rand.Seed(time.Now().UnixNano())
 
 	var passed atomic.Int32
 	var wg sync.WaitGroup

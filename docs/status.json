@@ -43,12 +43,17 @@
     },
     {
       "id": "SL-P1-01",
-      "status": "planned",
+      "status": "done",
       "gate": "G1",
       "deps": [
         "SL-P0-03"
       ],
-      "evidence": null
+      "evidence": [
+        "internal/clock: Clock interface (Now/After/NewTimer/Sleep), Virtual with event-queue heap, Real adapter",
+        "TestNoWallClockOutsideAdapter passes: no time.Now/After/Sleep/NewTicker outside internal/clock/real.go",
+        "virtual clock tests: ordering, single-advance firing at deadlines, Stop/Reset, Sleep advances",
+        "go test -race ./internal/clock/ passes"
+      ]
     },
     {
       "id": "SL-P1-02",

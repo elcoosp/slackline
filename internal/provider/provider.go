@@ -13,13 +13,8 @@ import (
 type Provider interface {
 	Name() string
 	Mode() types.Mode
-	Call(clock.Caller, types.Call) (types.Decision, error)
+	Call(clock.Clock, types.Call) (types.Decision, error)
 	Close() error
-}
-
-// Caller is an interface for the virtual clock.
-type Caller interface {
-	Now() time.Time
 }
 
 type simulatedProvider struct {
@@ -87,13 +82,15 @@ func NewSimulatedProvider(name string, mode types.Mode, pricePoints []struct {
 		failureChance:     failureChance,
 		rateLimitTokens:   rateLimit,
 		rateInterval:      interval,
-		lastRefill:        time.Now(),
 		rng:               rand.New(rand.NewSource(42)),
 	}
 }
 
-func (p *simulatedProvider) allowRateLimit() bool {
-	now := time.Now()
+func (p *simulatedProvider) allowRateLimit(c clock.Clock) bool {
+	now := c.Now()
+	if p.lastRefill.IsZero() {
+		p.lastRefill = now
+	}
 	elapsed := now.Sub(p.lastRefill)
 	tokensToAdd := int(elapsed / p.rateInterval)
 	if tokensToAdd > 0 {
@@ -111,8 +108,8 @@ func (p *simulatedProvider) allowRateLimit() bool {
 	return false
 }
 
-func (p *simulatedProvider) Call(_ clock.Caller, call types.Call) (types.Decision, error) {
-	if !p.allowRateLimit() {
+func (p *simulatedProvider) Call(c clock.Clock, call types.Call) (types.Decision, error) {
+	if !p.allowRateLimit(c) {
 		return types.Decision{}, errors.New("rate limit exceeded")
 	}
 	if p.failureChance > 0 && p.rng.Float64() < p.failureChance {

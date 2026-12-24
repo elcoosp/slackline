@@ -4,6 +4,8 @@ import (
 	"sort"
 	"time"
 
+	"github.com/elcoosp/slackline/internal/clock"
+
 	"github.com/elcoosp/slackline/internal/policy"
 	"github.com/elcoosp/slackline/internal/types"
 )
@@ -42,8 +44,9 @@ func Sweep(config SweepConfig) []SweepResult {
 
 // singleSweep runs a single sweep iteration with the given parameters.
 func singleSweep(deadlineTightness, stepError, priority float64) SweepResult {
+	now := clock.NewVirtual(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)).Now()
 	deadlineSeconds := 2.0 / deadlineTightness
-	deadline := time.Now().Add(time.Duration(deadlineSeconds * float64(time.Second)))
+	deadline := now.Add(time.Duration(deadlineSeconds * float64(time.Second)))
 
 	call := types.Call{
 		TaskID:         "sweep-task",
@@ -59,7 +62,6 @@ func singleSweep(deadlineTightness, stepError, priority float64) SweepResult {
 	}
 
 	p := policy.Default()
-	now := time.Now()
 	decision := p.Decide(now, task, call, types.Estimates{
 		RealtimeQ: 50 * time.Millisecond,
 		BatchQ:    500 * time.Millisecond,

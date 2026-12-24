@@ -7,6 +7,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/elcoosp/slackline/internal/clock"
 )
 
 // JournalRecord represents a single journal entry.
@@ -28,6 +30,8 @@ type Journal struct {
 	encoder *bufio.Writer
 	path    string
 	closed  bool
+	clock   clock.Clock
+	done    chan struct{}
 }
 
 // RecordType constants
@@ -49,6 +53,8 @@ func New(path string) (*Journal, error) {
 		file:    f,
 		encoder: bufio.NewWriterSize(f, 256),
 		path:    path,
+		clock:   clock.NewReal(),
+		done:    make(chan struct{}),
 	}
 	// Start background group-commit goroutine
 	go j.groupCommitLoop()
@@ -85,6 +91,7 @@ func (j *Journal) Close() error {
 		return nil
 	}
 	j.closed = true
+	close(j.done)
 	j.mu.Unlock()
 	// Stop group-commit goroutine by closing the file
 	// Flush and close
@@ -125,16 +132,16 @@ func (j *Journal) groupCommit() error {
 // groupCommitLoop periodically group-commits the journal.
 // This runs in a separate goroutine.
 func (j *Journal) groupCommitLoop() {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+	timer := j.clock.NewTimer(2 * time.Second)
 	for {
 		select {
-		case <-ticker.C:
+		case <-timer.C():
 			if err := j.groupCommit(); err != nil {
-				// Log error but continue
 				_ = err
 			}
-		case <-time.After(24 * time.Hour):
+			timer.Reset(2 * time.Second)
+		case <-j.done:
+			timer.Stop()
 			return
 		}
 	}

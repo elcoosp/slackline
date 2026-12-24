@@ -15,7 +15,7 @@ import (
 func main() {
 	// Initialize a deterministic clock starting from a known time
 	now := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	c := clock.MakeClock(now)
+	c := clock.NewVirtual(now)
 	log.Println("Clock initialized at:", c.Now())
 
 	// Advance the clock through a simulation timeline

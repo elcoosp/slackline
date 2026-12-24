@@ -22,7 +22,7 @@ The runnable version of this snippet is [`example_test.go`](example_test.go)
 
 ```go
 now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-c := clock.MakeClock(now)
+c := clock.NewVirtual(now)
 p := policy.New()
 
 prov := provider.NewSimulatedProvider(
