@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"slackline/internal/clock"
-	"slackline/internal/policy"
-	"slackline/internal/types"
+	"github.com/elcoosp/slackline/internal/clock"
+	"github.com/elcoosp/slackline/internal/policy"
+	"github.com/elcoosp/slackline/internal/types"
 )
 
 // BenchmarkDefaultPolicy_Decide runs a benchmark for the default policy decision function.

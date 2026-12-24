@@ -1,167 +1,86 @@
 # slackline
 
-**Deterministic virtual clock + policy-driven scheduler for replayable Go workflows**
+**Deterministic simulation and gateway for realtime-vs-batch LLM scheduling.**
 
-<p align="center"><img src="https://cdn.jsdelivr.net/gh/elcoosp/slackline@main/docs/logo.png" alt="slackline logo" width="300"/>
-</p>
+<p align="center"><img src="https://cdn.jsdelivr.net/gh/elcoosp/slackline@main/docs/logo.png" alt="slackline logo" width="300" /></p>
 
-<p>
-<strong>slackline</strong> — A Go library for deterministic simulation of model provider pipelines with virtual clocks, policy-driven routing decisions, and rate-limited provider calls. Build replayable, testable workflows that simulate realtime/batch processing with price distributions, latency quantiles, and failure injection.
-</p>
+slackline decides, for each LLM call inside an end-to-end task deadline, whether to
+run it in realtime (fast, expensive) or defer it to batch (cheap, slow), with a
+rescue call when the slack runs out. Everything simulates against an injected
+clock with seeded distributions, so a seed reproduces the same decisions and
+charges byte for byte.
 
-<p>
-<a href="https://github.com/elcoosp/slackline/actions"><img src="https://img.shields.io/github/actions/workflow/elcoosp/slackline/ci.yml?style=flat-square&label=build" alt="Build status"/></a>
-<a href="https://go.dev/doc/go-modules"><img src="https://img.shields.io/badge/go-1.27.5-orange?style=flat-square" alt="Go version"/></a>
-</p>
-
----
+Status: hardening pass in progress. The build is green (`go build ./...`), and the
+package-level capabilities listed below are the ones implemented today. See
+[docs/STATUS.md](docs/STATUS.md) for the milestone ratchet and
+[docs/architecture.md](docs/architecture.md) for the design.
 
 ## Quickstart
 
+The runnable version of this snippet is [`example_test.go`](example_test.go)
+(`go test -run Example ./`).
+
 ```go
-import (
-    "slackline/internal/clock"
-    "slackline/internal/policy"
-    "slackline/internal/types"
-    "slackline/internal/provider"
-)
-
-// Initialize deterministic clock
-now := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 c := clock.MakeClock(now)
+p := policy.New()
 
-// Create default policy
-p := policy.Default()
-
-// Create simulated provider with rate limiting, price/latency distributions
-provider := provider.NewSimulatedProvider(
+prov := provider.NewSimulatedProvider(
     "openai-realtime",
     types.Realtime,
-    []struct{ Fraction float64; Price float64 }{
-        {Fraction: 0.5, Price: 0.01},
-        {Fraction: 1.0, Price: 0.05},
-    },
-    []struct{ Fraction float64; Duration time.Duration }{
-        {Fraction: 0.5, Duration: 10 * time.Millisecond},
-        {Fraction: 1.0, Duration: 100 * time.Millisecond},
-    },
-    failureChance: 0.05,
-    rateLimit: 100,
+    []struct {
+        Fraction float64
+        Price    float64
+    }{{Fraction: 0.5, Price: 0.01}, {Fraction: 1.0, Price: 0.05}},
+    []struct {
+        Fraction float64
+        Duration time.Duration
+    }{{Fraction: 0.5, Duration: 10 * time.Millisecond}, {Fraction: 1.0, Duration: 100 * time.Millisecond}},
+    0.05,
+    100,
 )
+defer prov.Close()
 
-// Advance clock and make policy decision
 c.Advance(100 * time.Millisecond)
-decision := p.Decide(now, types.Task{
+decision := p.Decide(c.Now(), types.Task{
     ID:            "task-001",
     Deadline:      now.Add(2 * time.Second),
     ExpectedSteps: 3,
 }, types.Call{
-    TaskID:        "task-001",
-    Step:          1,
-    Deferrable:    true,
+    TaskID:         "task-001",
+    Step:           1,
+    IdempotencyKey: "idem-001",
+    Deferrable:     true,
 }, types.Estimates{
     RealtimeQ: 50 * time.Millisecond,
     BatchQ:    500 * time.Millisecond,
     Healthy:   true,
 })
+fmt.Println(decision.Mode, "|", decision.Reason)
+// batch | deferrable, budget exceeds batch quantile
 ```
 
-**Output:**
+## Packages
 
-```
-Policy decision: Mode=Batch, Reason=deferrable, budget exceeds batch quantile
-```
-## Features
+| Package | What it does |
+|---|---|
+| `internal/clock` | Deterministic clock (`MakeClock`, `Now`, `Advance`) injected into every simulated component |
+| `internal/types` | `Task`, `Call`, `Mode` (realtime/batch/reject), `Decision`, `Estimates`, `Policy` |
+| `internal/policy` | Pure budget-vs-quantile policy with rescue-time computation and explicit rejection |
+| `internal/provider` | Simulated providers: price/latency distributions, token-bucket rate limit, failure injection |
+| `internal/gateway` | HTTP `POST /decide` and `POST /dispatch` entry points |
+| `internal/journal` | Durable intent journal |
+| `internal/recovery` | Journal replay after a crash |
+| `internal/admission` | Per-tenant admission control |
 
-- **Deterministic virtual clock** (`internal/clock`) — `MakeClock`, `Now`, `Advance` for replayable simulations with controlled time progression
-- **Core types** (`internal/types`) — `Task`, `Call`, `Mode` (Realtime/Batch), `Decision`, `Estimates`, `Policy` interface
-- **Default policy scheduling** (`internal/policy`) — Budget/quantile-based routing decisions with deferrability handling, rescue time computation, and graceful degradation
-- **Simulated providers** (`internal/provider`) — Price distributions, latency quantiles, token-bucket rate limiting (seed 42 for reproducibility), failure injection, `Close()` support
-- **Scheduler** (`internal/scheduler`) — Policy-driven routing with `DecideAndRoute()` method
-- **Unit test coverage** — 5 tests in `internal/policy/default_test.go` covering realtime, deferrable batch, deadline exceeded, and insufficient budget scenarios
+## Development
 
-## Usage
-
-### Basic policy decision
-
-```go
-decision := policy.Decide(now, task, call, types.Estimates{
-    RealtimeQ: 50 * time.Millisecond,
-    BatchQ:    500 * time.Millisecond,
-    Healthy:   true,
-})
+```sh
+go build ./...
+go vet ./...
+go test ./...
 ```
 
-### Scheduler integration
+## License
 
-```go
-sched := scheduler.New(policy.Default(), map[types.Mode]types.Provider{
-    types.Realtime:  provider,
-    types.Batch:     provider,
-})
-decision, err := sched.DecideAndRoute(clock.Caller, task, call)
-```
-
-### Rate-limited provider calls
-
-```go
-decision, err := provider.Call(clock.Caller, types.Call{
-    TaskID:        "task-001",
-    Step:          1,
-    Deferrable:    true,
-})
-if err != nil {
-    // rate limit exceeded or provider failure
-}
-```
-
-## Status
-
-> [!NOTE]
-> Early-stage and experimental (pre-1.0). The core packages are implemented, with unit tests currently in `internal/policy`; broader test coverage is in progress. Built and tested with Go 1.27.5.
-
-## Trade-offs
-
-### Realtime vs Batch Mode
-
-The system supports two execution modes with distinct trade-offs:
-
-**Realtime Mode** (`types.Realtime`):
-
-- **Pros**: Lowest latency, immediate processing, best for interactive workflows
-- **Cons**: Higher cost per operation, requires healthy provider, stricter deadlines
-- **Use case**: User-facing interactions, immediate responses needed
-
-**Batch Mode** (`types.Batch`):
-
-- **Pros**: Lower cost, more resilient to provider issues, higher throughput
-- **Cons**: Higher latency, delayed processing, not suitable for interactive use
-- **Use case**: Background processing, report generation, cost optimization
-
-**Decision Routing**: The default policy routes calls to realtime mode when:
-
-- The call is marked as `Deferrable: false`
-- The realtime quantile budget is sufficient
-- The provider is healthy (`Estimates.Healthy: true`)
-
-Otherwise, calls default to batch mode. The `Decision.Reason` field documents the routing decision (e.g., "deferrable", "insufficient budget", "unhealthy provider").
-
-### Failure Injection Trade-offs
-
-Chaos testing (L13) validates that the system degrades gracefully under:
-
-- **Provider brownout**: System sheds non-critical calls while preserving critical paths
-- **Clock jumps**: Decisions remain valid with adjusted timestamps
-- **Full disk**: Journal gracefully stops recording new entries without crashing
-
-The 95% pass threshold ensures reliable operation while allowing for transient failures.
-
-### Cost vs Latency Trade-off
-
-The `Estimates` struct quantifies this trade-off:
-
-- `RealtimeQ`: Target latency quantile for realtime mode (e.g., 50ms)
-- `BatchQ`: Target latency quantile for batch mode (e.g., 500ms)
-- `Healthy`: Provider health status affecting mode selection
-
-Tighter realtime quantiles increase cost, looser quantiles decrease cost but increase latency.
+MIT — see [LICENSE](LICENSE).

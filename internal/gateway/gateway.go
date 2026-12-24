@@ -5,9 +5,9 @@ import (
 	"net/http"
 	"time"
 
-	"slackline/internal/clock"
-	"slackline/internal/provider"
-	"slackline/internal/types"
+	"github.com/elcoosp/slackline/internal/clock"
+	"github.com/elcoosp/slackline/internal/provider"
+	"github.com/elcoosp/slackline/internal/types"
 )
 
 // DecisionExplain contains the explanation for a policy decision.

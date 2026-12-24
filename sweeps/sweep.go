@@ -4,8 +4,8 @@ import (
 	"sort"
 	"time"
 
-	"slackline/internal/policy"
-	"slackline/internal/types"
+	"github.com/elcoosp/slackline/internal/policy"
+	"github.com/elcoosp/slackline/internal/types"
 )
 
 // SweepConfig holds the configuration for a parameter sweep.

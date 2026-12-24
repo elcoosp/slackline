@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"slackline/internal/types"
+	"github.com/elcoosp/slackline/internal/types"
 )
 
 // Task with deadline far in the future, deferrable call

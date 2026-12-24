@@ -1,7 +1,7 @@
 package policy
 
 import (
-	"slackline/internal/types"
+	"github.com/elcoosp/slackline/internal/types"
 	"time"
 )
 

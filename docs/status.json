@@ -12,6 +12,19 @@
         "gateway.go single HandleDispatch, no literal escape sequences",
         "types.Mode.String() maps Realtime/Batch/Reject to safe lowercase tokens"
       ]
+    },
+    {
+      "id": "SL-P0-02",
+      "status": "done",
+      "gate": "G0",
+      "deps": [
+        "SL-P0-01"
+      ],
+      "evidence": [
+        "go.mod module github.com/elcoosp/slackline",
+        "2.4 MB binary and '=' removed",
+        "Example test passes"
+      ]
     }
   ]
 }

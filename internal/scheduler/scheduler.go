@@ -1,8 +1,8 @@
 package scheduler
 
 import (
-	"slackline/internal/provider"
-	"slackline/internal/types"
+	"github.com/elcoosp/slackline/internal/provider"
+	"github.com/elcoosp/slackline/internal/types"
 	"time"
 )
 

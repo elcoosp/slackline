@@ -1,0 +1,8 @@
+# build output
+/slackline
+*.test
+*.out
+
+# local tooling
+.DS_Store
+coverage.*

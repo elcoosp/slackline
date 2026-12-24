@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"slackline/internal/types"
+	"github.com/elcoosp/slackline/internal/types"
 )
 
 // TokenBucket is a token bucket rate limiter per tenant.

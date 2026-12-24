@@ -5,9 +5,9 @@ import (
 	"os"
 	"time"
 
-	"slackline/internal/clock"
-	"slackline/internal/policy"
-	"slackline/internal/types"
+	"github.com/elcoosp/slackline/internal/clock"
+	"github.com/elcoosp/slackline/internal/policy"
+	"github.com/elcoosp/slackline/internal/types"
 )
 
 // Entry point demonstrating the deterministic virtual clock and default policy.

@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"slackline/internal/journal"
-	"slackline/internal/types"
+	"github.com/elcoosp/slackline/internal/journal"
+	"github.com/elcoosp/slackline/internal/types"
 )
 
 // Recovery manages the reconciliation of journal records after a crash (e.g., kill -9).

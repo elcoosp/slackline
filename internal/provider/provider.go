@@ -4,8 +4,8 @@ import (
 	"errors"
 	"math"
 	"math/rand"
-	"slackline/internal/clock"
-	"slackline/internal/types"
+	"github.com/elcoosp/slackline/internal/clock"
+	"github.com/elcoosp/slackline/internal/types"
 	"time"
 )
 

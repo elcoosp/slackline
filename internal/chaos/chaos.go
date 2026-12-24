@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"slackline/internal/clock"
-	"slackline/internal/journal"
-	"slackline/internal/types"
+	"github.com/elcoosp/slackline/internal/clock"
+	"github.com/elcoosp/slackline/internal/journal"
+	"github.com/elcoosp/slackline/internal/types"
 )
 
 // ChaosTestRunner runs chaos tests to verify invariants under failure conditions.
