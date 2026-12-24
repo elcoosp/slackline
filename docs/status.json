@@ -119,12 +119,17 @@
     },
     {
       "id": "SL-P2-02",
-      "status": "planned",
+      "status": "done",
       "gate": "G2",
       "deps": [
         "SL-P2-01"
       ],
-      "evidence": null
+      "evidence": [
+        "recovery keyed by IdempotencyKey: first result wins per key (I1); Pending lists intents without result",
+        "Charges accumulate every result cost including rescued duplicates; DuplicateResults/DuplicateIntents counted",
+        "ClientCharges attributes charges by ClientID",
+        "TestKill9BoundaryMatrix: 40 seeded journals x every frame boundary + torn finals, \u003e 200 crash points, all replay clean"
+      ]
     },
     {
       "id": "SL-P3-01",

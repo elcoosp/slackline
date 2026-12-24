@@ -1,144 +1,157 @@
+// Package recovery replays the journal after a crash. Results are keyed by
+// idempotency key so at most one result is delivered per key (invariant I1),
+// while every provider charge — including rescued duplicates — is counted
+// (invariant I3).
 package recovery
 
 import (
-	"errors"
+	"fmt"
+	"sort"
 	"time"
 
 	"github.com/elcoosp/slackline/internal/journal"
 	"github.com/elcoosp/slackline/internal/types"
 )
 
-// Recovery manages the reconciliation of journal records after a crash (e.g., kill -9).
-// It reads all journal records, groups them by client ID, and determines the correct
-// set of charges to apply, eliminating duplicates.
+// Delivered is the single result chosen for an idempotency key.
+type Delivered struct {
+	IdempotencyKey string
+	Mode           types.Mode
+	Provider       string
+	Cost           float64
+	At             int64
+}
+
+// Report is the outcome of reconciling a journal.
+type Report struct {
+	// Delivered holds the first result recorded per idempotency key.
+	Delivered map[string]Delivered
+	// Pending lists keys that have an intent but no result, sorted.
+	Pending []string
+	// Charges sums every recorded provider charge per key, duplicates included.
+	Charges map[string]float64
+	// TotalCharge is the sum over Charges.
+	TotalCharge float64
+	// DuplicateResults counts result records beyond the first for a key.
+	DuplicateResults int
+	// DuplicateIntents counts intent records beyond the first for a key.
+	DuplicateIntents int
+	// Truncated counts torn-tail records discarded during load.
+	Truncated int
+	// RecordCount is the number of intact records read.
+	RecordCount int
+	// ClientCharges attributes charges to client IDs when records carry one.
+	ClientCharges map[string]float64
+}
+
+// Recovery reads and reconciles one journal file.
 type Recovery struct {
-	journal *journal.Journal
-	// records caches the parsed journal records
-	records []journal.Record
+	path      string
+	records   []journal.Record
+	loaded    bool
+	truncated int
 }
 
-// NewRecovery creates a new Recovery instance that reads from the given journal.
-func NewRecovery(j *journal.Journal) *Recovery {
-	return &Recovery{
-		journal: j,
-	}
+// New creates a Recovery bound to the journal at path.
+func New(path string) *Recovery {
+	return &Recovery{path: path}
 }
 
-// LoadAll reads all journal records from the journal file and parses them.
-func (r *Recovery) LoadAll() error {
-	records, _, err := journal.ReadAll(r.journal.Path())
+// Load reads the journal, keeping intact records and counting a torn tail.
+func (r *Recovery) Load() error {
+	records, truncated, err := journal.ReadAll(r.path)
 	if err != nil {
-		return err
+		return fmt.Errorf("recovery load: %w", err)
 	}
 	r.records = records
+	r.truncated = truncated
+	r.loaded = true
 	return nil
 }
 
-// Reconcile groups journal records by client ID and determines the final set of
-// charges to apply. Duplicate records (same client ID and record type) are resolved
-// by keeping the most recent one.
-func (r *Recovery) Reconcile() (map[string]types.Decision, error) {
-	if r.records == nil {
-		if err := r.LoadAll(); err != nil {
+// Truncated returns the number of torn-tail records discarded during load.
+func (r *Recovery) Truncated() int { return r.truncated }
+
+// Records returns the loaded records.
+func (r *Recovery) Records() []journal.Record { return r.records }
+
+// Reconcile produces the report. Load is called automatically if needed.
+func (r *Recovery) Reconcile() (*Report, error) {
+	if !r.loaded {
+		if err := r.Load(); err != nil {
 			return nil, err
 		}
 	}
-
-	// Group records by client ID
-	grouped := make(map[string][]journal.Record)
-	for _, rec := range r.records {
-		grouped[rec.ClientID] = append(grouped[rec.ClientID], rec)
+	rep := &Report{
+		Delivered:     make(map[string]Delivered),
+		Charges:       make(map[string]float64),
+		ClientCharges: make(map[string]float64),
+		Truncated:     r.truncated,
+		RecordCount:   len(r.records),
 	}
-
-	// For each client, determine the final decision
-	decisions := make(map[string]types.Decision)
-	for clientID, recs := range grouped {
-		// Sort records by timestamp (already sorted) and then by record type priority
-		// Priority order: call > shed > defer > rescue > reject
-		var finalRec *journal.Record
-		for i := range recs {
-			rec := &recs[i]
-			if finalRec == nil {
-				finalRec = rec
+	intents := make(map[string]int)
+	for _, rec := range r.records {
+		key := rec.IdempotencyKey
+		if key == "" {
+			key = rec.ClientID
+		}
+		if key == "" {
+			continue
+		}
+		switch rec.Type {
+		case journal.TypeIntent:
+			intents[key]++
+			if intents[key] > 1 {
+				rep.DuplicateIntents++
+			}
+		case journal.TypeResult:
+			rep.Charges[key] += rec.Cost
+			rep.TotalCharge += rec.Cost
+			if rec.ClientID != "" {
+				rep.ClientCharges[rec.ClientID] += rec.Cost
+			}
+			if _, seen := rep.Delivered[key]; seen {
+				rep.DuplicateResults++
 				continue
 			}
-			// Keep the record with higher priority
-			if isHigherPriority(string(rec.Type), string(finalRec.Type)) {
-				finalRec = rec
-			}
-		}
-
-		if finalRec != nil {
-			// Convert the final journal record to a types.Decision
-			// This is a simplified mapping - full implementation would parse the
-			// original provider decision from the journal
-			decisions[clientID] = types.Decision{
-				Mode:     types.Realtime, // placeholder
-				Reason:   finalRec.Reason,
-				RescueAt: time.Time{},
+			rep.Delivered[key] = Delivered{
+				IdempotencyKey: key,
+				Mode:           modeFromString(rec.Mode),
+				Provider:       rec.Provider,
+				Cost:           rec.Cost,
+				At:             rec.At,
 			}
 		}
 	}
-
-	return decisions, nil
-}
-
-// isHigherPriority returns true if recType1 has higher priority than recType2.
-func isHigherPriority(recType1, recType2 string) bool {
-	priorityOrder := map[string]int{
-		"call":   4,
-		"shed":   3,
-		"defer":  2,
-		"rescue": 1,
-		"reject": 0,
-	}
-
-	p1, ok1 := priorityOrder[recType1]
-	p2, ok2 := priorityOrder[recType2]
-	if !ok1 || !ok2 {
-		return false // unknown type, keep the existing one
-	}
-	return p1 > p2
-}
-
-// DecideForClient determines the final decision for a given client ID after reconciliation.
-// This is a convenience method that combines LoadAll and Reconcile for a single client.
-func (r *Recovery) DecideForClient(clientID string) (types.Decision, error) {
-	decisions, err := r.Reconcile()
-	if err != nil {
-		return types.Decision{}, err
-	}
-	d, ok := decisions[clientID]
-	if !ok {
-		return types.Decision{}, errors.New("no decision found for client ID: " + clientID)
-	}
-	return d, nil
-}
-
-// JournalRecordInfo holds information about a journal record for display/debugging.
-type JournalRecordInfo struct {
-	RecordType string
-	ClientID   string
-	Reason     string
-	Timestamp  int64
-}
-
-// Info returns human-readable information about the reconciliation result.
-func (r *Recovery) Info() ([]JournalRecordInfo, error) {
-	if r.records == nil {
-		if err := r.LoadAll(); err != nil {
-			return nil, err
+	for key := range intents {
+		if _, done := rep.Delivered[key]; !done {
+			rep.Pending = append(rep.Pending, key)
 		}
 	}
+	sort.Strings(rep.Pending)
+	return rep, nil
+}
 
-	info := make([]JournalRecordInfo, 0, len(r.records))
+func modeFromString(s string) types.Mode {
+	switch s {
+	case types.Realtime.String():
+		return types.Realtime
+	case types.Batch.String():
+		return types.Batch
+	case types.Reject.String():
+		return types.Reject
+	default:
+		return types.Realtime
+	}
+}
+
+// Since filters records at or after a timestamp; handy for time-bounded replay.
+func (r *Recovery) Since(t time.Time) []journal.Record {
+	out := make([]journal.Record, 0, len(r.records))
 	for _, rec := range r.records {
-		info = append(info, JournalRecordInfo{
-			RecordType: string(rec.Type),
-			ClientID:   rec.ClientID,
-			Reason:     rec.Reason,
-			Timestamp:  rec.At,
-		})
+		if rec.At >= t.UnixNano() {
+			out = append(out, rec)
+		}
 	}
-	return info, nil
+	return out
 }
