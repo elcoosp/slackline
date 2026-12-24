@@ -75,6 +75,40 @@ validates that every claim below is ledger-backed.
 | `journal_group_commit_p99` | 23 | ms | fsync of a grouped batch of journal records |
 <!-- ledger:end -->
 
+## Library usage
+
+The module root is the public API (`package slackline`): constructors and type
+aliases re-export the internal packages so external modules can import
+`github.com/elcoosp/slackline` directly. See [docs/library.md](docs/library.md)
+for the full API tour.
+
+```go
+import slackline "github.com/elcoosp/slackline"
+
+clk := slackline.NewVirtualClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+prov, err := slackline.NewSimulatedProvider(slackline.Config{
+    Name: "realtime", Mode: slackline.Realtime,
+    Prices:    []slackline.PricePoint{{Fraction: 1.0, Price: 0.05}},
+    Latencies: []slackline.LatencyPoint{{Fraction: 1.0, Duration: 80 * time.Millisecond}},
+    Seed:      7,
+}, clk)
+```
+
+## HTTP endpoints
+
+`slackline.NewGateway` serves:
+
+| Route | Method | Purpose |
+|---|---|---|
+| `/decide` | POST | policy decision + provider call (JSON or SSE via `Accept: text/event-stream` / `?stream=1`) |
+| `/dispatch` | POST | direct provider call bypassing policy |
+| `/healthz` | GET | liveness probe, `{"status":"ok"}` |
+| `/metrics` | GET | Prometheus text counters (`decisions_total`, `provider_calls_total`, `provider_errors_total`, `cache_replays_total`) |
+
+Every response echoes `X-Request-Id`; errors are JSON `{"error":"..."}` with
+`Content-Type: application/json`. `Gateway.Serve(ctx, ln)` shuts down gracefully
+when `ctx` is cancelled.
+
 ## Packages
 
 | Package | What it does |

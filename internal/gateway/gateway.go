@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/elcoosp/slackline/internal/clock"
@@ -180,10 +181,12 @@ func withRequestID(next http.Handler) http.Handler {
 	})
 }
 
+var requestFallback atomic.Uint64
+
 func newRequestID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("%x", time.Now().UnixNano())
+		return fmt.Sprintf("fallback-%016x", requestFallback.Add(1))
 	}
 	return hex.EncodeToString(b[:])
 }
