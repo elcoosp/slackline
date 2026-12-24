@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/elcoosp/slackline/internal/clock"
 )
 
 // Row is one measured metric.
@@ -80,4 +82,4 @@ func Find(rows []Row, metric string) (Row, bool) {
 }
 
 // Now stamps a row timestamp.
-func Now() string { return time.Now().UTC().Format(time.RFC3339) }
+func Now() string { return clock.NewReal().Now().UTC().Format(time.RFC3339) }
