@@ -93,7 +93,7 @@ type Journal struct {
 // Open opens (creating if needed) the journal at path and starts the group
 // commit goroutine.
 func Open(path string, opts Options) (*Journal, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("journal open: %w", err)
 	}
@@ -147,7 +147,7 @@ func (j *Journal) append(rec Record, syncNow bool) (uint64, error) {
 		return 0, ErrRecordLarge
 	}
 	frame := make([]byte, frameHeader+len(payload))
-	binary.BigEndian.PutUint32(frame[0:4], uint32(len(payload)))
+	binary.BigEndian.PutUint32(frame[0:4], uint32(len(payload))) //nolint:gosec // length is capped at MaxRecordSize (16 MiB)
 	binary.BigEndian.PutUint32(frame[4:8], crc32.Checksum(payload, crcTable))
 	copy(frame[frameHeader:], payload)
 	if _, err := j.f.Write(frame); err != nil {
@@ -166,7 +166,7 @@ func (j *Journal) syncLocked() error {
 	j.syncs++
 	if err := j.syncFn(j.f); err != nil {
 		j.syncErr = err
-		return fmt.Errorf("%w: %v", ErrSyncFailed, err)
+		return fmt.Errorf("%w: %w", ErrSyncFailed, err)
 	}
 	j.dirty = false
 	return nil
@@ -341,7 +341,7 @@ func ReadAll(path string) (records []Record, truncated int, err error) {
 			if offset >= size {
 				return records, truncated + 1, nil
 			}
-			return records, truncated, fmt.Errorf("%w: %v", ErrCorrupt, err)
+			return records, truncated, fmt.Errorf("%w: %w", ErrCorrupt, err)
 		}
 		records = append(records, rec)
 	}

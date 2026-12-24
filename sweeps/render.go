@@ -3,7 +3,6 @@ package sweeps
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"strings"
 )
 
@@ -76,21 +75,20 @@ func RenderSVG(all, frontier []Point) string {
 	y := func(v float64) float64 { return h - padB - (h-padT-padB)*(v/maxViol) }
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="%.0f" height="%.0f" viewBox="0 0 %.0f %.0f" font-family="sans-serif" font-size="11">`+"\n", w, h, w, h))
+	fmt.Fprintf(&sb, `<svg xmlns="http://www.w3.org/2000/svg" width="%.0f" height="%.0f" viewBox="0 0 %.0f %.0f" font-family="sans-serif" font-size="11">`+"\n", w, h, w, h)
 	sb.WriteString(`<rect width="100%" height="100%" fill="#fff"/>` + "\n")
-	sb.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="#333"/>`+"\n", padL, h-padB, w-padR, h-padB))
-	sb.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="#333"/>`+"\n", padL, padT, padL, h-padB))
-	sb.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle">cost per task (USD, max %.4f)</text>`+"\n", (padL+w-padR)/2, h-15, maxCost))
-	sb.WriteString(fmt.Sprintf(`<text x="15" y="%.1f" transform="rotate(-90 15 %.1f)" text-anchor="middle">SLO violation rate (max %.3f)</text>`+"\n", (padT+h-padB)/2, (padT+h-padB)/2, maxViol))
+	fmt.Fprintf(&sb, `<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="#333"/>`+"\n", padL, h-padB, w-padR, h-padB)
+	fmt.Fprintf(&sb, `<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="#333"/>`+"\n", padL, padT, padL, h-padB)
+	fmt.Fprintf(&sb, `<text x="%.1f" y="%.1f" text-anchor="middle">cost per task (USD, max %.4f)</text>`+"\n", (padL+w-padR)/2, h-15, maxCost)
+	fmt.Fprintf(&sb, `<text x="15" y="%.1f" transform="rotate(-90 15 %.1f)" text-anchor="middle">SLO violation rate (max %.3f)</text>`+"\n", (padT+h-padB)/2, (padT+h-padB)/2, maxViol)
 	for _, p := range all {
-		sb.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="4" fill="#9bb7d4" opacity="0.75"/>`+"\n", x(p.Cost), y(p.ViolationRate)))
+		fmt.Fprintf(&sb, `<circle cx="%.1f" cy="%.1f" r="4" fill="#9bb7d4" opacity="0.75"/>`+"\n", x(p.Cost), y(p.ViolationRate))
 	}
 	for _, p := range frontier {
-		sb.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="5" fill="#c0392b"/>`+"\n", x(p.Cost), y(p.ViolationRate)))
-		sb.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f">%s</text>`+"\n", x(p.Cost)+7, y(p.ViolationRate)-6, escape(p.Label)))
+		fmt.Fprintf(&sb, `<circle cx="%.1f" cy="%.1f" r="5" fill="#c0392b"/>`+"\n", x(p.Cost), y(p.ViolationRate))
+		fmt.Fprintf(&sb, `<text x="%.1f" y="%.1f">%s</text>`+"\n", x(p.Cost)+7, y(p.ViolationRate)-6, escape(p.Label))
 	}
 	sb.WriteString("</svg>\n")
-	_ = math.Abs
 	return sb.String()
 }
 

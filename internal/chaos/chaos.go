@@ -75,7 +75,7 @@ func runBrownout(rep *Report, run int) {
 		fail(rep, run, "setup", err.Error())
 		return
 	}
-	defer os.RemoveAll(dir)
+	defer cleanupDir(dir)
 	path := filepath.Join(dir, "j.wal")
 	j, err := journal.Open(path, journal.Options{GroupInterval: time.Hour})
 	if err != nil {
@@ -281,7 +281,7 @@ func RunDiskFull(cfg Config) Report {
 		path := filepath.Join(dir, "j.wal")
 		j, err := journal.Open(path, journal.Options{GroupInterval: time.Hour})
 		if err != nil {
-			os.RemoveAll(dir)
+			cleanupDir(dir)
 			fail(&rep, run, "setup", err.Error())
 			continue
 		}
@@ -302,8 +302,8 @@ func RunDiskFull(cfg Config) Report {
 			Seed:      rng.Int63(),
 		}, clk)
 		if err != nil {
-			j.Close()
-			os.RemoveAll(dir)
+			closeQuietly(j)
+			cleanupDir(dir)
 			fail(&rep, run, "setup", err.Error())
 			continue
 		}
@@ -323,14 +323,14 @@ func RunDiskFull(cfg Config) Report {
 			charged[key] += res.Cost
 			_, _ = j.Append(journal.Record{Type: journal.TypeResult, IdempotencyKey: key, At: clk.Now().UnixNano(), Cost: res.Cost, Provider: "rt", Mode: "realtime"})
 		}
-		_ = j.Close()
+		closeQuietly(j)
 		report, err := recovery.New(path).Reconcile()
 		if err != nil {
-			os.RemoveAll(dir)
+			cleanupDir(dir)
 			fail(&rep, run, "recovery", err.Error())
 			continue
 		}
-		os.RemoveAll(dir)
+		cleanupDir(dir)
 		if syncFailures == 0 {
 			fail(&rep, run, "injection", "ENOSPC fault never fired")
 		}
@@ -361,4 +361,12 @@ func abs(f float64) float64 {
 		return -f
 	}
 	return f
+}
+
+func cleanupDir(dir string) {
+	_ = os.RemoveAll(dir) //nolint:gosec // best-effort cleanup of a private temp dir
+}
+
+func closeQuietly(j *journal.Journal) {
+	_ = j.Close() //nolint:gosec // best-effort cleanup on an error path
 }

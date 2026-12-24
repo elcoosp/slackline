@@ -21,12 +21,12 @@ type Config struct {
 	Oracle        bool
 }
 
-// Row is an aggregated sweep point for one parameter tuple and strategy.
+// Row is an aggregated sweep point for one parameter tuple and strategyegy.
 type Row struct {
 	Deadline          time.Duration `json:"deadline_ns"`
 	DeadlineTightness float64       `json:"deadline_tightness"`
 	ExpectedSteps     int           `json:"expected_steps"`
-	Strategy          string        `json:"strategy"`
+	Strategy          string        `json:"strategyegy"`
 	CostPerTask       float64       `json:"cost_per_task"`
 	CostLow           float64       `json:"cost_ci_low"`
 	CostHigh          float64       `json:"cost_ci_high"`
@@ -46,7 +46,7 @@ func Strategies(rt, bt provider.Config) []sim.Strategy {
 	}
 }
 
-// Run sweeps over deadline tightness and step-estimate error for every strategy
+// Run sweeps over deadline tightness and step-estimate error for every strategyegy
 // and seed, returning rows with 95% confidence intervals.
 func Run(cfg Config) ([]Row, error) {
 	if cfg.Seeds <= 0 {
@@ -58,20 +58,20 @@ func Run(cfg Config) ([]Row, error) {
 	if len(cfg.ExpectedSteps) == 0 {
 		cfg.ExpectedSteps = []int{cfg.Base.Steps}
 	}
-	strats := Strategies(cfg.Base.Realtime, cfg.Base.Batch)
+	strategys := Strategies(cfg.Base.Realtime, cfg.Base.Batch)
 	var rows []Row
 	for _, dl := range cfg.Deadlines {
 		for _, expected := range cfg.ExpectedSteps {
-			for _, strat := range strats {
+			for _, strategy := range strategys {
 				var costs, violations []float64
 				for seed := int64(1); seed <= int64(cfg.Seeds); seed++ {
 					c := cfg.Base
 					c.Seed = seed
 					c.Deadline = dl
 					c.ExpectedSteps = expected
-					rep, err := sim.Run(c, strat)
+					rep, err := sim.Run(c, strategy)
 					if err != nil {
-						return nil, fmt.Errorf("sweep %s seed %d: %w", strat.Name(), seed, err)
+						return nil, fmt.Errorf("sweep %s seed %d: %w", strategy.Name(), seed, err)
 					}
 					costs = append(costs, rep.CostPerTask)
 					violations = append(violations, rep.ViolationRate)
@@ -79,7 +79,7 @@ func Run(cfg Config) ([]Row, error) {
 				row := Row{
 					Deadline:      dl,
 					ExpectedSteps: expected,
-					Strategy:      strat.Name(),
+					Strategy:      strategy.Name(),
 					Seeds:         cfg.Seeds,
 				}
 				row.CostPerTask, row.CostLow, row.CostHigh = meanCI(costs)

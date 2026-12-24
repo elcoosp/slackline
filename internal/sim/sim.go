@@ -87,8 +87,8 @@ func defaults(cfg *Config) {
 	}
 }
 
-// Run executes one deterministic simulation of strategy over cfg.
-func Run(cfg Config, strat Strategy) (Report, error) {
+// Run executes one deterministic simulation of strategyegy over cfg.
+func Run(cfg Config, strategy Strategy) (Report, error) {
 	defaults(&cfg)
 	clk := clock.NewVirtual(Epoch)
 	rt, err := provider.NewSimulated(cfg.Realtime, clk)
@@ -104,7 +104,7 @@ func Run(cfg Config, strat Strategy) (Report, error) {
 		return Report{}, err
 	}
 	est := estimate.New(cfg.Estimator)
-	rep := Report{Strategy: strat.Name()}
+	rep := Report{Strategy: strategy.Name()}
 	ctx := context.Background()
 	class := "default"
 
@@ -139,7 +139,7 @@ func Run(cfg Config, strat Strategy) (Report, error) {
 			rq, _ := est.Estimate(now, rt.Name(), class, cfg.Quantile)
 			bq, _ := est.Estimate(now, bt.Name(), class, cfg.Quantile)
 			estimates := types.Estimates{Healthy: true, RealtimeQ: rq, BatchQ: bq}
-			dec := strat.Decide(now, task, call, estimates)
+			dec := strategy.Decide(now, task, call, estimates)
 			if dec.Mode == types.Reject {
 				tr.Rejected++
 				continue

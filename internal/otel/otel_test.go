@@ -76,7 +76,7 @@ func TestDecisionSpanCarriesAttributes(t *testing.T) {
 	}
 	attrs := map[string]string{}
 	for _, a := range spans[0].Attributes() {
-		attrs[string(a.Key)] = a.Value.Emit()
+		attrs[string(a.Key)] = a.Value.String()
 	}
 	if attrs[AttrDecisionMode] != "batch" || attrs[AttrDecisionReason] != entry.Reason || attrs[AttrTaskID] != "task-1" {
 		t.Fatalf("attributes = %v", attrs)

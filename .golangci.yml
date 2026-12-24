@@ -21,6 +21,14 @@ linters:
     presets:
       - comments
       - std-error-handling
+    rules:
+      # File paths come from CLI flags and test fixtures; the tool is not a
+      # network-facing file server.
+      - path: (.+)_test\.go
+        linters: [gosec]
+        text: "G304|G306|G301|G104|G115|G703|G122"
+      - linters: [gosec]
+        text: "G304|G306|G301|G703|G122"
 
 formatters:
   enable:

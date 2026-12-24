@@ -87,7 +87,7 @@ func runBench(args []string, stdout, stderr io.Writer) error {
 	add("loadgen_p999_added", float64(res.AddedP999.Nanoseconds())/1e6, "ms",
 		fmt.Sprintf("scheduled=%d completed=%d", res.Scheduled, res.Completed))
 	add("loadgen_service_p99", float64(res.ServiceP99.Nanoseconds())/1e6, "ms",
-		fmt.Sprintf("handler-only latency, excludes client scheduling"))
+		"handler-only latency, excludes client scheduling")
 	add("loadgen_throughput", res.Throughput, "req/s", fmt.Sprintf("target rate %.0f", *rate))
 
 	// 3. Journal sync latency (per-record fsync and group commit).

@@ -202,7 +202,7 @@ func (s *Simulated) Call(ctx context.Context, call types.Call) (CallResult, erro
 // CallAt is Call with an explicit start time: the clock is not advanced.
 func (s *Simulated) CallAt(ctx context.Context, at time.Time, call types.Call) (CallResult, error) {
 	if err := ctx.Err(); err != nil {
-		return CallResult{}, fmt.Errorf("%w: %v", ErrContextCancelled, err)
+		return CallResult{}, fmt.Errorf("%w: %w", ErrContextCancelled, err)
 	}
 	s.mu.Lock()
 	now := at

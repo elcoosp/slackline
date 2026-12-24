@@ -138,8 +138,8 @@ func (s *Sketch) Encode() []byte {
 	buf = binary.BigEndian.AppendUint64(buf, math.Float64bits(s.alpha))
 	buf = binary.BigEndian.AppendUint64(buf, uint64(len(keys)))
 	for _, k := range keys {
-		buf = binary.BigEndian.AppendUint32(buf, uint32(k))
-		buf = binary.BigEndian.AppendUint64(buf, uint64(s.counts[k]))
+		buf = binary.BigEndian.AppendUint32(buf, uint32(k))           //nolint:gosec // k is a sketch bucket index, round-tripped through DecodeSketch
+		buf = binary.BigEndian.AppendUint64(buf, uint64(s.counts[k])) //nolint:gosec // observation counts are non-negative
 	}
 	return buf
 }
@@ -156,7 +156,7 @@ func DecodeSketch(data []byte) (*Sketch, error) {
 		return nil, errors.Join(ErrCorruptData, err)
 	}
 	count := binary.BigEndian.Uint64(data[8:16])
-	if count > uint64((len(data)-16)/12) {
+	if count > uint64((len(data)-16)/12) { //nolint:gosec // len(data) >= 16 checked above
 		return nil, ErrCorruptData
 	}
 	off := 16
@@ -164,7 +164,7 @@ func DecodeSketch(data []byte) (*Sketch, error) {
 		if off+12 > len(data) {
 			return nil, ErrCorruptData
 		}
-		k := int32(binary.BigEndian.Uint32(data[off : off+4]))
+		k := int32(binary.BigEndian.Uint32(data[off : off+4])) //nolint:gosec // bucket indices are 32-bit signed values by construction
 		raw := binary.BigEndian.Uint64(data[off+4 : off+12])
 		off += 12
 		if raw > math.MaxInt64/2 {
