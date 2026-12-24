@@ -76,26 +76,34 @@ type Options struct {
 
 // Journal is an append-only framed WAL.
 type Journal struct {
-	mu       sync.Mutex
-	f        *os.File
-	path     string
-	seq      uint64
-	closed   bool
-	dirty    bool
-	wg       sync.WaitGroup
-	stop     chan struct{}
-	interval time.Duration
-	syncFn   func(*os.File) error
-	syncs    int
-	syncErr  error
+	mu        sync.Mutex
+	f         *os.File
+	path      string
+	seq       uint64
+	closed    bool
+	dirty     bool
+	wg        sync.WaitGroup
+	stop      chan struct{}
+	closeDone chan struct{}
+	closeErr  error
+	interval  time.Duration
+	syncFn    func(*os.File) error
+	syncs     int
+	syncErr   error
 }
 
-// Open opens (creating if needed) the journal at path and starts the group
-// commit goroutine.
+// Open opens (creating if needed) the journal at path, continues sequence
+// numbers from the last intact record of an existing file, and starts the
+// group commit goroutine. Existing bytes are never truncated.
 func Open(path string, opts Options) (*Journal, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("journal open: %w", err)
+	}
+	seq, err := lastSequence(path)
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("journal open scan: %w", err)
 	}
 	if opts.GroupInterval <= 0 {
 		opts.GroupInterval = 2 * time.Millisecond
@@ -105,15 +113,33 @@ func Open(path string, opts Options) (*Journal, error) {
 		clk = clock.NewReal()
 	}
 	j := &Journal{
-		f:        f,
-		path:     path,
-		stop:     make(chan struct{}),
-		interval: opts.GroupInterval,
-		syncFn:   platformSync,
+		f:         f,
+		path:      path,
+		seq:       seq,
+		stop:      make(chan struct{}),
+		closeDone: make(chan struct{}),
+		interval:  opts.GroupInterval,
+		syncFn:    platformSync,
 	}
 	j.wg.Add(1)
 	go j.groupCommitLoop(clk)
 	return j, nil
+}
+
+// lastSequence scans intact frames and returns the highest sequence number.
+// A torn tail is ignored; corruption before the tail is reported.
+func lastSequence(path string) (uint64, error) {
+	recs, _, err := ReadAll(path)
+	if err != nil {
+		return 0, err
+	}
+	var seq uint64
+	for _, r := range recs {
+		if r.Seq > seq {
+			seq = r.Seq
+		}
+	}
+	return seq, nil
 }
 
 // Path returns the journal file path.
@@ -224,12 +250,17 @@ func (j *Journal) groupCommitLoop(clk clock.Clock) {
 }
 
 // Close stops the group-commit goroutine, syncs pending records and closes the
-// file. It is safe to call more than once.
+// file. It is safe to call more than once, concurrently or sequentially, and
+// returns the same result to every caller.
 func (j *Journal) Close() error {
 	j.mu.Lock()
 	if j.closed {
+		done := j.closeDone
 		j.mu.Unlock()
-		return nil
+		<-done
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		return j.closeErr
 	}
 	j.closed = true
 	close(j.stop)
@@ -248,7 +279,9 @@ func (j *Journal) Close() error {
 	if err := j.f.Close(); err != nil {
 		errs = append(errs, err)
 	}
-	return errors.Join(errs...)
+	j.closeErr = errors.Join(errs...)
+	close(j.closeDone)
+	return j.closeErr
 }
 
 // sensitiveKeyNames are payload keys whose values are never persisted.

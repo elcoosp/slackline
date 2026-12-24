@@ -6,6 +6,7 @@ package chaos
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -354,6 +355,153 @@ func RunDiskFull(cfg Config) Report {
 		}
 	}
 	return rep
+}
+
+// RunCrashBoundary writes a real journal per seeded run, truncates the file at
+// a seeded frame boundary (a kill -9 between frames), and checks that recovery
+// replay matches the exact intact prefix while satisfying I1 and I3.
+func RunCrashBoundary(cfg Config) Report {
+	if cfg.Seed == 0 {
+		cfg.Seed = 1
+	}
+	if cfg.Runs <= 0 {
+		cfg.Runs = 200
+	}
+	rep := Report{Seed: cfg.Seed, Runs: cfg.Runs}
+	for run := 0; run < cfg.Runs; run++ {
+		rng := rand.New(rand.NewSource(cfg.Seed*65_537 + int64(run)))
+		runCrashBoundary(&rep, run, rng)
+	}
+	return rep
+}
+
+func runCrashBoundary(rep *Report, run int, rng *rand.Rand) {
+	dir, err := os.MkdirTemp("", "slackline-crash-*")
+	if err != nil {
+		fail(rep, run, "setup", err.Error())
+		return
+	}
+	defer cleanupDir(dir)
+	path := filepath.Join(dir, "j.wal")
+	j, err := journal.Open(path, journal.Options{GroupInterval: time.Hour})
+	if err != nil {
+		fail(rep, run, "setup", err.Error())
+		return
+	}
+	n := 4 + rng.Intn(7)
+	recs := make([]journal.Record, 0, n)
+	for i := 0; i < n; i++ {
+		key := fmt.Sprintf("k-%d", rng.Intn(4))
+		var rec journal.Record
+		if rng.Intn(2) == 0 {
+			rec = journal.Record{
+				Type: journal.TypeIntent, IdempotencyKey: key,
+				TaskID: fmt.Sprintf("task-%d", rng.Intn(3)), Mode: "batch", Reason: "intent", At: int64(i),
+			}
+		} else {
+			rec = journal.Record{
+				Type: journal.TypeResult, IdempotencyKey: key, Mode: "batch",
+				Provider: "bt", Cost: float64(rng.Intn(5)+1) / 100, At: int64(i),
+			}
+		}
+		if _, err := j.AppendSync(rec); err != nil {
+			closeQuietly(j)
+			fail(rep, run, "journal", err.Error())
+			return
+		}
+		recs = append(recs, rec)
+	}
+	if err := j.Close(); err != nil {
+		fail(rep, run, "journal", err.Error())
+		return
+	}
+	full, err := os.ReadFile(path)
+	if err != nil {
+		fail(rep, run, "journal", err.Error())
+		return
+	}
+	boundaries := crashFrameEnds(full)
+	if len(boundaries) != n+1 || boundaries[len(boundaries)-1] != len(full) {
+		fail(rep, run, "setup", fmt.Sprintf("replayed %d frames for %d records", len(boundaries)-1, n))
+		return
+	}
+	prefixCount := rng.Intn(len(boundaries))
+	if err := os.Truncate(path, int64(boundaries[prefixCount])); err != nil {
+		fail(rep, run, "truncate", err.Error())
+		return
+	}
+	report, err := recovery.New(path).Reconcile()
+	if err != nil {
+		fail(rep, run, "recovery", err.Error())
+		return
+	}
+	prefix := recs[:prefixCount]
+	var wantCharge float64
+	delivered := make(map[string]float64)
+	pending := make(map[string]bool)
+	duplicates := 0
+	for _, rec := range prefix {
+		switch rec.Type {
+		case journal.TypeIntent:
+			pending[rec.IdempotencyKey] = true
+		case journal.TypeResult:
+			wantCharge += rec.Cost
+			if _, seen := delivered[rec.IdempotencyKey]; seen {
+				duplicates++
+				continue
+			}
+			delivered[rec.IdempotencyKey] = rec.Cost
+		}
+	}
+	if report.Truncated != 0 {
+		fail(rep, run, "I1", fmt.Sprintf("boundary cut counted %d truncated records", report.Truncated))
+	}
+	if report.RecordCount != prefixCount {
+		fail(rep, run, "I1", fmt.Sprintf("record count %d != intact prefix %d", report.RecordCount, prefixCount))
+	}
+	if abs(report.TotalCharge-wantCharge) > 1e-9 {
+		fail(rep, run, "I3", fmt.Sprintf("charge %v != prefix sum %v", report.TotalCharge, wantCharge))
+	}
+	if report.DuplicateResults != duplicates {
+		fail(rep, run, "I3", fmt.Sprintf("duplicate results %d != %d", report.DuplicateResults, duplicates))
+	}
+	if len(report.Delivered) != len(delivered) {
+		fail(rep, run, "I1", fmt.Sprintf("delivered %d keys, want %d", len(report.Delivered), len(delivered)))
+	}
+	for key, cost := range delivered {
+		d, ok := report.Delivered[key]
+		if !ok {
+			fail(rep, run, "I1", "missing delivery for "+key)
+			continue
+		}
+		if abs(d.Cost-cost) > 1e-9 {
+			fail(rep, run, "I3", fmt.Sprintf("delivered %s cost %v != first result %v", key, d.Cost, cost))
+		}
+		delete(pending, key)
+	}
+	if len(report.Pending) != len(pending) {
+		fail(rep, run, "I1", fmt.Sprintf("pending %v, want %d keys", report.Pending, len(pending)))
+	}
+	for _, key := range report.Pending {
+		if !pending[key] {
+			fail(rep, run, "I1", "unexpected pending key "+key)
+		}
+	}
+}
+
+func crashFrameEnds(data []byte) []int {
+	ends := []int{0}
+	off := 0
+	for off+8 <= len(data) {
+		length := int(binary.BigEndian.Uint32(data[off : off+4]))
+		next := off + 8 + length
+		if next > len(data) {
+			break
+		}
+		ends = append(ends, next)
+		off = next
+	}
+	return ends
 }
 
 func abs(f float64) float64 {

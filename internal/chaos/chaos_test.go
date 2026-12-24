@@ -32,3 +32,24 @@ func TestDiskFullFaultInjection(t *testing.T) {
 		t.Fatalf("disk full failures (%d): %+v", len(rep.Failures), rep.Failures[:min(5, len(rep.Failures))])
 	}
 }
+
+func TestCrashBoundarySeededScenarios(t *testing.T) {
+	rep := RunCrashBoundary(Config{Seed: 1, Runs: 150})
+	if !rep.OK() {
+		t.Fatalf("crash boundary failures (%d): %+v", len(rep.Failures), rep.Failures[:min(5, len(rep.Failures))])
+	}
+	if rep.Runs != 150 {
+		t.Fatalf("runs = %d", rep.Runs)
+	}
+}
+
+func TestCrashBoundaryReproducibleBySeed(t *testing.T) {
+	a := RunCrashBoundary(Config{Seed: 42, Runs: 30})
+	b := RunCrashBoundary(Config{Seed: 42, Runs: 30})
+	if !reflect.DeepEqual(a, b) {
+		t.Fatal("same seed produced different crash boundary reports")
+	}
+	if !a.OK() {
+		t.Fatalf("seed 42 failed: %+v", a.Failures)
+	}
+}
