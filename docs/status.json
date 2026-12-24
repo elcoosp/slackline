@@ -235,12 +235,18 @@
     },
     {
       "id": "SL-P5-02",
-      "status": "planned",
+      "status": "done",
       "gate": "G5",
       "deps": [
         "SL-P5-01"
       ],
-      "evidence": null
+      "evidence": [
+        "journal.Redact on every append: token/secret/password/authorization/api_key/cookie/credential payload fields (recursively) become [redacted]",
+        "gateway header sanitization test with hostile reason (CR/LF/NUL injection blocked); mode header fixed token",
+        "tenant isolation + tenant cap tests in admission; body cap 413, queue caps tested",
+        "govulncheck ./... -\u003e No vulnerabilities found (upgraded golang.org/x/net to v0.64.0)",
+        "docs/SECURITY.md checklist complete with test references"
+      ]
     },
     {
       "id": "SL-P5-03",

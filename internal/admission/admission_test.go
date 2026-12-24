@@ -248,3 +248,31 @@ func TestDeferrableIsGrantedWhenNoInteractiveWaits(t *testing.T) {
 		t.Fatalf("grants = %+v, want one deferrable grant", grants)
 	}
 }
+
+func TestTenantIsolation(t *testing.T) {
+	c := clock.NewVirtual(epoch)
+	a := newAdmission(t, c, func(cfg *Config) {
+		cfg.Tenants = map[string]TenantConfig{
+			"t1": {Rate: 1, Burst: 1},
+			"t2": {Rate: 1, Burst: 1},
+		}
+		cfg.MaxTenants = 2
+	})
+	if r := a.Submit(Request{IdempotencyKey: "a1", Tenant: "t1"}); r.Outcome != Accepted {
+		t.Fatalf("t1 first: %+v", r)
+	}
+	if r := a.Submit(Request{IdempotencyKey: "a2", Tenant: "t1"}); r.Outcome == Accepted {
+		t.Fatalf("t1 second should be throttled: %+v", r)
+	}
+	if r := a.Submit(Request{IdempotencyKey: "b1", Tenant: "t2"}); r.Outcome != Accepted {
+		t.Fatalf("t2 must not be affected by t1 exhaustion: %+v", r)
+	}
+	// An unknown tenant hits the tenant cap and cannot disturb existing buckets.
+	if r := a.Submit(Request{IdempotencyKey: "c1", Tenant: "t3"}); r.Outcome != Shed {
+		t.Fatalf("t3 should be shed by tenant cap: %+v", r)
+	}
+	c.Advance(time.Second)
+	if r := a.Submit(Request{IdempotencyKey: "a3", Tenant: "t1"}); r.Outcome != Accepted {
+		t.Fatalf("t1 refill broken: %+v", r)
+	}
+}

@@ -287,3 +287,40 @@ func TestCloseStopsGoroutineAndIsIdempotent(t *testing.T) {
 		t.Fatalf("after close: recs=%d truncated=%d err=%v", len(recs), truncated, err)
 	}
 }
+
+func TestRedactionStripsSensitivePayloadFields(t *testing.T) {
+	j, path := openTest(t, Options{GroupInterval: time.Hour})
+	if _, err := j.Append(Record{
+		Type: TypeIntent, IdempotencyKey: "k", Reason: "ok",
+		Payload: map[string]any{
+			"api_key":       "sk-live-secret",
+			"Authorization": "Bearer abc",
+			"nested":        map[string]any{"password": "hunter2", "safe": "value"},
+			"safe":          "kept",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"sk-live-secret", "Bearer abc", "hunter2"} {
+		if strings.Contains(string(data), leak) {
+			t.Fatalf("journal leaked %q", leak)
+		}
+	}
+	recs, _, err := ReadAll(path)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("recs=%v err=%v", recs, err)
+	}
+	if recs[0].Payload["safe"] != "kept" {
+		t.Fatalf("safe field lost: %+v", recs[0].Payload)
+	}
+	if recs[0].Payload["api_key"] != "[redacted]" {
+		t.Fatalf("api_key not redacted: %+v", recs[0].Payload)
+	}
+}

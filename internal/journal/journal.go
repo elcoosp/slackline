@@ -11,6 +11,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -137,6 +138,7 @@ func (j *Journal) append(rec Record, syncNow bool) (uint64, error) {
 	}
 	j.seq++
 	rec.Seq = j.seq
+	rec = Redact(rec)
 	payload, err := json.Marshal(rec)
 	if err != nil {
 		return 0, fmt.Errorf("journal marshal: %w", err)
@@ -247,6 +249,42 @@ func (j *Journal) Close() error {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// sensitiveKeyNames are payload keys whose values are never persisted.
+var sensitiveKeyNames = []string{"token", "secret", "password", "passwd", "authorization", "api_key", "apikey", "cookie", "credential"}
+
+// Redact returns a copy of rec with sensitive payload fields replaced by
+// "[redacted]". Journal writes always pass records through Redact.
+func Redact(rec Record) Record {
+	if len(rec.Payload) == 0 {
+		return rec
+	}
+	clone := make(map[string]any, len(rec.Payload))
+	for k, v := range rec.Payload {
+		if isSensitiveKey(k) {
+			clone[k] = "[redacted]"
+			continue
+		}
+		if m, ok := v.(map[string]any); ok {
+			nested := Redact(Record{Payload: m})
+			clone[k] = nested.Payload
+			continue
+		}
+		clone[k] = v
+	}
+	rec.Payload = clone
+	return rec
+}
+
+func isSensitiveKey(k string) bool {
+	lk := strings.ToLower(k)
+	for _, s := range sensitiveKeyNames {
+		if strings.Contains(lk, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // ReadAll parses every intact record from path. A torn or truncated final

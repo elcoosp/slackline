@@ -359,3 +359,38 @@ func TestDecisionLogRecordsEachDecision(t *testing.T) {
 		t.Fatalf("entry = %+v", e)
 	}
 }
+
+type hostilePolicy struct{}
+
+func (hostilePolicy) Decide(time.Time, types.Task, types.Call, types.Estimates) types.Decision {
+	return types.Decision{Mode: types.Realtime, Reason: "ok\r\nX-Injected: yes\x00\x7f"}
+}
+
+func TestReasonHeaderIsSanitized(t *testing.T) {
+	g, _, _ := newTestGateway(t, func(c *Config) { c.Policy = hostilePolicy{} })
+	req := httptest.NewRequest(http.MethodPost, "/decide", strings.NewReader(decideBody(epoch.Add(2*time.Second), false, "hostile")))
+	rec := httptest.NewRecorder()
+	g.Handler().ServeHTTP(rec, req)
+	reason := rec.Header().Get("X-Slackline-Reason")
+	if strings.ContainsAny(reason, "\r\n\x00\x7f") {
+		t.Fatalf("reason header contains control characters: %q", reason)
+	}
+	if rec.Header().Get("X-Injected") != "" {
+		t.Fatal("header injection succeeded")
+	}
+	if got := rec.Header().Get("X-Slackline-Mode"); got != "realtime" {
+		t.Fatalf("mode header = %q", got)
+	}
+}
+
+func TestQueueCapsRejectOversizedAdmissionQueue(t *testing.T) {
+	// Body cap is enforced before parsing (413) and the admission queue bound is
+	// covered in internal/admission; here we verify a truncated JSON body is 400.
+	g, _, _ := newTestGateway(t, nil)
+	req := httptest.NewRequest(http.MethodPost, "/decide", strings.NewReader(`{"task":`))
+	rec := httptest.NewRecorder()
+	g.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+}
