@@ -5,10 +5,15 @@
 package gateway
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -29,6 +34,7 @@ const (
 	DefaultReadTimeout       = 10 * time.Second
 	DefaultWriteTimeout      = 30 * time.Second
 	DefaultIdleTimeout       = 60 * time.Second
+	DefaultShutdownTimeout   = 10 * time.Second
 )
 
 // Config configures a Gateway.
@@ -45,6 +51,7 @@ type Config struct {
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
 	IdleTimeout       time.Duration
+	ShutdownTimeout   time.Duration
 }
 
 // DecisionExplain is the decision part of every response.
@@ -55,11 +62,12 @@ type DecisionExplain struct {
 	Remaining time.Duration `json:"remaining,omitempty"`
 }
 
-// Gateway serves /decide and /dispatch.
+// Gateway serves /healthz, /metrics, /decide and /dispatch.
 type Gateway struct {
 	cfg     Config
 	mu      sync.Mutex
 	results map[string]cachedResult
+	metrics *metrics
 }
 
 type cachedResult struct {
@@ -90,15 +98,21 @@ func New(cfg Config) (*Gateway, error) {
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = DefaultIdleTimeout
 	}
-	return &Gateway{cfg: cfg, results: make(map[string]cachedResult)}, nil
+	if cfg.ShutdownTimeout <= 0 {
+		cfg.ShutdownTimeout = DefaultShutdownTimeout
+	}
+	return &Gateway{cfg: cfg, results: make(map[string]cachedResult), metrics: newMetrics()}, nil
 }
 
 // Handler returns the HTTP router.
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", g.handleHealthz)
+	mux.HandleFunc("/metrics", g.handleMetrics)
 	mux.HandleFunc("/decide", g.HandleDecide)
 	mux.HandleFunc("/dispatch", g.HandleDispatch)
-	return mux
+	mux.HandleFunc("/", handleNotFound)
+	return withRequestID(mux)
 }
 
 // Server returns an http.Server with the configured timeouts. The caller sets Addr.
@@ -110,6 +124,68 @@ func (g *Gateway) Server() *http.Server {
 		WriteTimeout:      g.cfg.WriteTimeout,
 		IdleTimeout:       g.cfg.IdleTimeout,
 	}
+}
+
+// Serve serves the gateway on ln until ctx is cancelled, then shuts the server
+// down gracefully within the configured ShutdownTimeout. It returns nil after a
+// clean shutdown or the first server error.
+func (g *Gateway) Serve(ctx context.Context, ln net.Listener) error {
+	srv := g.Server()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ln)
+	}()
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), g.cfg.ShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		_ = srv.Close()
+		return fmt.Errorf("gateway: shutdown: %w", err)
+	}
+	if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+func (g *Gateway) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+func handleNotFound(w http.ResponseWriter, _ *http.Request) {
+	writeError(w, http.StatusNotFound, "not found")
+}
+
+func withRequestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := sanitizeHeader(r.Header.Get("X-Request-Id"))
+		if id == "" {
+			id = newRequestID()
+		}
+		w.Header().Set("X-Request-Id", id)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func newRequestID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
 }
 
 func (g *Gateway) estimates() types.Estimates {
@@ -125,6 +201,10 @@ type decideRequest struct {
 }
 
 func decodeBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) bool {
+	if r.Body != nil && r.ContentLength != 0 && !isJSONContentType(r.Header.Get("Content-Type")) {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported media type: expected application/json")
+		return false
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(dst); err != nil {
@@ -148,6 +228,17 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func isJSONContentType(ct string) bool {
+	if strings.TrimSpace(ct) == "" {
+		return true
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	return mt == "application/json" || strings.HasSuffix(mt, "+json")
 }
 
 func sanitizeHeader(s string) string {
@@ -207,6 +298,7 @@ func (g *Gateway) HandleDecide(w http.ResponseWriter, r *http.Request) {
 	req.Call.IdempotencyKey = key
 
 	if cached, ok := g.lookup(key); ok {
+		g.metrics.incCacheReplay()
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Idempotency-Replayed", "true")
 		w.Header().Set("X-Slackline-Mode", cached.explain.Mode)
@@ -219,6 +311,7 @@ func (g *Gateway) HandleDecide(w http.ResponseWriter, r *http.Request) {
 
 	now := g.cfg.Clock.Now()
 	dec := g.cfg.Policy.Decide(now, req.Task, req.Call, g.estimates())
+	g.metrics.incDecision(dec.Mode.String())
 	explain := DecisionExplain{
 		Mode:      dec.Mode.String(),
 		Reason:    dec.Reason,
@@ -286,8 +379,10 @@ func (g *Gateway) HandleDecide(w http.ResponseWriter, r *http.Request) {
 		writeSSE(w, flusher, "decision", explain)
 	}
 
+	g.metrics.incProviderCall(prov.Name())
 	res, err := prov.Call(callCtx, req.Call)
 	if err != nil {
+		g.metrics.incProviderError(prov.Name())
 		if g.cfg.Journal != nil {
 			_, _ = g.cfg.Journal.Append(journal.Record{
 				Type:           journal.TypeResult,
@@ -302,9 +397,7 @@ func (g *Gateway) HandleDecide(w http.ResponseWriter, r *http.Request) {
 			writeSSE(w, flusher, "error", map[string]string{"error": err.Error()})
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadGateway)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 
@@ -380,8 +473,10 @@ func (g *Gateway) HandleDispatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	g.metrics.incProviderCall(prov.Name())
 	res, err := prov.Call(r.Context(), req.Call)
 	if err != nil {
+		g.metrics.incProviderError(prov.Name())
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
