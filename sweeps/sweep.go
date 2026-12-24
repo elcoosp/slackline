@@ -1,114 +1,143 @@
+// Package sweeps runs parameter sweeps over the deterministic simulator and
+// computes Pareto frontiers of cost per task against SLO violation rate.
 package sweeps
 
 import (
+	"fmt"
+	"math"
 	"sort"
 	"time"
 
-	"github.com/elcoosp/slackline/internal/clock"
-
-	"github.com/elcoosp/slackline/internal/policy"
-	"github.com/elcoosp/slackline/internal/types"
+	"github.com/elcoosp/slackline/internal/provider"
+	"github.com/elcoosp/slackline/internal/sim"
 )
 
-// SweepConfig holds the configuration for a parameter sweep.
-type SweepConfig struct {
-	DeadlineTightness []float64
-	StepError         []float64
-	Priority          float64
+// Config configures a sweep.
+type Config struct {
+	Seeds         int
+	Deadlines     []time.Duration
+	ExpectedSteps []int
+	Base          sim.Config
+	Oracle        bool
 }
 
-// SweepResult holds the result of a single sweep iteration.
-type SweepResult struct {
-	DeadlineTightness float64
-	StepError         float64
-	Priority          float64
-	Cost              float64
-	SLOViolation      bool
-	Mode              types.Mode
+// Row is an aggregated sweep point for one parameter tuple and strategy.
+type Row struct {
+	Deadline          time.Duration `json:"deadline_ns"`
+	DeadlineTightness float64       `json:"deadline_tightness"`
+	ExpectedSteps     int           `json:"expected_steps"`
+	Strategy          string        `json:"strategy"`
+	CostPerTask       float64       `json:"cost_per_task"`
+	CostLow           float64       `json:"cost_ci_low"`
+	CostHigh          float64       `json:"cost_ci_high"`
+	ViolationRate     float64       `json:"violation_rate"`
+	ViolationLow      float64       `json:"violation_ci_low"`
+	ViolationHigh     float64       `json:"violation_ci_high"`
+	Seeds             int           `json:"seeds"`
 }
 
-// Sweep runs a parameter sweep over the given configuration.
-func Sweep(config SweepConfig) []SweepResult {
-	results := make([]SweepResult, 0)
-	for _, dt := range config.DeadlineTightness {
-		for _, se := range config.StepError {
-			result := singleSweep(dt, se, config.Priority)
-			results = append(results, result)
+// Strategies builds the four baselines.
+func Strategies(rt, bt provider.Config) []sim.Strategy {
+	return []sim.Strategy{
+		sim.AllRealtime{},
+		sim.AllBatch{},
+		sim.FixedThreshold{Threshold: 500 * time.Millisecond},
+		sim.Oracle{Know: sim.KnowledgeFrom(rt, bt)},
+	}
+}
+
+// Run sweeps over deadline tightness and step-estimate error for every strategy
+// and seed, returning rows with 95% confidence intervals.
+func Run(cfg Config) ([]Row, error) {
+	if cfg.Seeds <= 0 {
+		cfg.Seeds = 30
+	}
+	if len(cfg.Deadlines) == 0 {
+		cfg.Deadlines = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
+	}
+	if len(cfg.ExpectedSteps) == 0 {
+		cfg.ExpectedSteps = []int{cfg.Base.Steps}
+	}
+	strats := Strategies(cfg.Base.Realtime, cfg.Base.Batch)
+	var rows []Row
+	for _, dl := range cfg.Deadlines {
+		for _, expected := range cfg.ExpectedSteps {
+			for _, strat := range strats {
+				var costs, violations []float64
+				for seed := int64(1); seed <= int64(cfg.Seeds); seed++ {
+					c := cfg.Base
+					c.Seed = seed
+					c.Deadline = dl
+					c.ExpectedSteps = expected
+					rep, err := sim.Run(c, strat)
+					if err != nil {
+						return nil, fmt.Errorf("sweep %s seed %d: %w", strat.Name(), seed, err)
+					}
+					costs = append(costs, rep.CostPerTask)
+					violations = append(violations, rep.ViolationRate)
+				}
+				row := Row{
+					Deadline:      dl,
+					ExpectedSteps: expected,
+					Strategy:      strat.Name(),
+					Seeds:         cfg.Seeds,
+				}
+				row.CostPerTask, row.CostLow, row.CostHigh = meanCI(costs)
+				row.ViolationRate, row.ViolationLow, row.ViolationHigh = meanCI(violations)
+				rows = append(rows, row)
+			}
 		}
 	}
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].Cost < results[j].Cost
-	})
-	return results
+	return rows, nil
 }
 
-// singleSweep runs a single sweep iteration with the given parameters.
-func singleSweep(deadlineTightness, stepError, priority float64) SweepResult {
-	now := clock.NewVirtual(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)).Now()
-	deadlineSeconds := 2.0 / deadlineTightness
-	deadline := now.Add(time.Duration(deadlineSeconds * float64(time.Second)))
-
-	call := types.Call{
-		TaskID:         "sweep-task",
-		Step:           1,
-		Deferrable:     true,
-		IdempotencyKey: "sweep-id",
+func meanCI(xs []float64) (mean, lo, hi float64) {
+	n := len(xs)
+	if n == 0 {
+		return 0, 0, 0
 	}
-
-	task := types.Task{
-		ID:            "sweep-task",
-		Deadline:      deadline,
-		ExpectedSteps: int(float64(3) * (1 + stepError)),
+	for _, x := range xs {
+		mean += x
 	}
-
-	p := policy.Default()
-	decision := p.Decide(now, task, call, types.Estimates{
-		RealtimeQ: 50 * time.Millisecond,
-		BatchQ:    500 * time.Millisecond,
-		Healthy:   true,
-	})
-
-	var cost float64
-	switch decision.Mode {
-	case types.Realtime:
-		cost = 0.05
-	case types.Batch:
-		cost = 0.01
+	mean /= float64(n)
+	if n == 1 {
+		return mean, mean, mean
 	}
-
-	sloViolation := false
-	if decision.Mode == types.Realtime {
-		remaining := deadline.Sub(now)
-		sloViolation = remaining < 50*time.Millisecond
+	var sq float64
+	for _, x := range xs {
+		d := x - mean
+		sq += d * d
 	}
-
-	return SweepResult{
-		DeadlineTightness: deadlineTightness,
-		StepError:         stepError,
-		Priority:          priority,
-		Cost:              cost,
-		SLOViolation:      sloViolation,
-		Mode:              decision.Mode,
-	}
+	half := 1.96 * math.Sqrt(sq/float64(n-1)) / math.Sqrt(float64(n))
+	return mean, mean - half, mean + half
 }
 
-// ParetoFrontier extracts the Pareto frontier from sweep results.
-func ParetoFrontier(results []SweepResult) []SweepResult {
-	if len(results) == 0 {
+// Point is a labelled (cost, violation) outcome.
+type Point struct {
+	Label         string  `json:"label"`
+	Cost          float64 `json:"cost"`
+	ViolationRate float64 `json:"violation_rate"`
+}
+
+// ParetoFrontier returns the non-dominated points: no other point is at least
+// as good on both axes and strictly better on one. Result is ordered by cost.
+func ParetoFrontier(points []Point) []Point {
+	if len(points) == 0 {
 		return nil
 	}
-	sort.Slice(results, func(i, j int) bool {
-		if results[i].Cost != results[j].Cost {
-			return results[i].Cost < results[j].Cost
+	sorted := append([]Point(nil), points...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].Cost != sorted[j].Cost {
+			return sorted[i].Cost < sorted[j].Cost
 		}
-		return !results[i].SLOViolation && results[j].SLOViolation
+		return sorted[i].ViolationRate < sorted[j].ViolationRate
 	})
-	var frontier []SweepResult
-	bestSLO := true
-	for _, r := range results {
-		if !r.SLOViolation || !bestSLO {
-			frontier = append(frontier, r)
-			bestSLO = r.SLOViolation
+	var frontier []Point
+	bestViolation := math.Inf(1)
+	for _, p := range sorted {
+		if p.ViolationRate < bestViolation {
+			frontier = append(frontier, p)
+			bestViolation = p.ViolationRate
 		}
 	}
 	return frontier

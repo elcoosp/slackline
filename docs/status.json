@@ -192,12 +192,18 @@
     },
     {
       "id": "SL-P4-02",
-      "status": "planned",
+      "status": "done",
       "gate": "G4",
       "deps": [
         "SL-P4-01"
       ],
-      "evidence": null
+      "evidence": [
+        "internal/sim: deterministic discrete-event simulator reusing policy/provider/dispatcher/estimator",
+        "4 baselines: all-realtime, all-batch, fixed-threshold, clairvoyant oracle (exact for deterministic configs)",
+        "TestOracleNeverBeatenOnDeterministicConfig across deadlines: oracle \u003c= every zero-violation baseline cost, and \u003c= all-batch violations",
+        "sweeps: deadline tightness x step-estimate error x 4 strategies x 30 seeds with 95% CIs; Pareto frontier tested",
+        "one command: slackline sweep -\u003e bench/sweep/pareto.{json,md,svg} (committed real output)"
+      ]
     },
     {
       "id": "SL-P4-03",
