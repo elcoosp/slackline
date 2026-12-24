@@ -24,9 +24,9 @@ type ChaosTestRunner struct {
 // NewChaosTestRunner creates a new ChaosTestRunner.
 func NewChaosTestRunner(j *journal.Journal, p types.Policy, c clock.Caller, e types.Estimates) *ChaosTestRunner {
 	return &ChaosTestRunner{
-		journal: j,
-		policy:  p,
-		clock:   c,
+		journal:   j,
+		policy:    p,
+		clock:     c,
 		estimates: e,
 	}
 }
@@ -35,7 +35,7 @@ func NewChaosTestRunner(j *journal.Journal, p types.Policy, c clock.Caller, e ty
 func (c *ChaosTestRunner) ProviderBrownout(iterations int, failureRate float64) (bool, error) {
 	rand.Seed(time.Now().UnixNano())
 
-	passed := int32(0)
+	var passed atomic.Int32
 	var wg sync.WaitGroup
 
 	for i := 0; i < iterations; i++ {
@@ -43,14 +43,14 @@ func (c *ChaosTestRunner) ProviderBrownout(iterations int, failureRate float64) 
 		go func(trial int) {
 			defer wg.Done()
 			if c.brownoutTrial(trial, failureRate) {
-				atomic.AddInt32(&passed, 1)
+				passed.Add(1)
 			}
 		}(i)
 	}
 
 	wg.Wait()
 
-	successRate := float64(atomic.LoadInt32(&passed)) / float64(iterations)
+	successRate := float64(passed.Load()) / float64(iterations)
 	if successRate < 0.95 {
 		return false, fmt.Errorf("brownout test failed: only %.2f%% of trials passed, need >= 95%%", successRate*100)
 	}
@@ -61,9 +61,9 @@ func (c *ChaosTestRunner) ProviderBrownout(iterations int, failureRate float64) 
 func (c *ChaosTestRunner) brownoutTrial(trial int, failureRate float64) bool {
 	now := c.clock.Now()
 	call := types.Call{
-		TaskID:        fmt.Sprintf("brownout-%d", trial),
-		Step:          1,
-		Deferrable:    true,
+		TaskID:         fmt.Sprintf("brownout-%d", trial),
+		Step:           1,
+		Deferrable:     true,
 		IdempotencyKey: fmt.Sprintf("brownout-id-%d", trial),
 	}
 
@@ -105,9 +105,9 @@ func (c *ChaosTestRunner) ClockJump(duration time.Duration) error {
 	c.clock.Advance(duration)
 
 	call := types.Call{
-		TaskID:        "clock-jump-test",
-		Step:          1,
-		Deferrable:    true,
+		TaskID:         "clock-jump-test",
+		Step:           1,
+		Deferrable:     true,
 		IdempotencyKey: "clock-jump-id",
 	}
 
@@ -150,9 +150,9 @@ func (c *ChaosTestRunner) DiskFull(iterations int) (bool, error) {
 			defer wg.Done()
 			now := c.clock.Now()
 			call := types.Call{
-				TaskID:        fmt.Sprintf("disk-%d", trial),
-				Step:          1,
-				Deferrable:    true,
+				TaskID:         fmt.Sprintf("disk-%d", trial),
+				Step:           1,
+				Deferrable:     true,
 				IdempotencyKey: fmt.Sprintf("disk-id-%d", trial),
 			}
 
@@ -183,8 +183,8 @@ func (c *ChaosTestRunner) DiskFull(iterations int) (bool, error) {
 
 	wg.Wait()
 
-	successRate := float64(atomic.LoadInt32(&passed)) / float64(iterations)
-	failureRate := float64(atomic.LoadInt32(&failed)) / float64(iterations)
+	successRate := float64(passed.Load()) / float64(iterations)
+	failureRate := float64(failed.Load()) / float64(iterations)
 
 	// Graceful handling: pass if success rate >= 95% (up to 5% failures)
 	// or if failure rate > 0% (simulating disk-full conditions where some operations fail)

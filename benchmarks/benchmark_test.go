@@ -24,9 +24,9 @@ func BenchmarkDefaultPolicy_Decide(b *testing.B) {
 		ExpectedSteps: 3,
 	}
 	call := types.Call{
-		TaskID:        "bench-task",
-		Step:          1,
-		Deferrable:    true,
+		TaskID:         "bench-task",
+		Step:           1,
+		Deferrable:     true,
 		IdempotencyKey: "bench-id",
 	}
 
@@ -54,9 +54,9 @@ func BenchmarkPolicyReplay(b *testing.B) {
 		ExpectedSteps: 3,
 	}
 	call := types.Call{
-		TaskID:        "bench-replay-task",
-		Step:          1,
-		Deferrable:    true,
+		TaskID:         "bench-replay-task",
+		Step:           1,
+		Deferrable:     true,
 		IdempotencyKey: "bench-replay-id",
 	}
 

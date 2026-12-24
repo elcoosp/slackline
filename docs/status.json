@@ -1,0 +1,17 @@
+{
+  "generated_from": "milestones/*.md",
+  "milestones": [
+    {
+      "id": "SL-P0-01",
+      "status": "done",
+      "gate": "G0",
+      "deps": [],
+      "evidence": [
+        "go build ./... (exit 0)",
+        "go vet ./... (exit 0)",
+        "gateway.go single HandleDispatch, no literal escape sequences",
+        "types.Mode.String() maps Realtime/Batch/Reject to safe lowercase tokens"
+      ]
+    }
+  ]
+}

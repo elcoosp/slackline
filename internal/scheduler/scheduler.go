@@ -9,8 +9,8 @@ import (
 // Scheduler uses a Policy to make routing decisions for calls.
 // It determines whether a call should be processed in realtime or batch mode.
 type Scheduler struct {
-	policy     types.Policy
-	providers  map[types.Mode]provider.Provider
+	policy    types.Policy
+	providers map[types.Mode]provider.Provider
 }
 
 // New creates a new scheduler with the given policy and providers.
@@ -32,7 +32,7 @@ func (s *Scheduler) DecideAndRoute(now time.Time, t types.Task, c types.Call) (t
 
 	decision := s.policy.Decide(now, t, c, est)
 
-// Route to the appropriate provider based on the decision mode
+	// Route to the appropriate provider based on the decision mode
 	if _, ok := s.providers[decision.Mode]; ok {
 		// In a real implementation, we'd pass context and handle the provider call
 		// For now, just return the decision

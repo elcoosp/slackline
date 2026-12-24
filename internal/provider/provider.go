@@ -98,7 +98,7 @@ func (p *simulatedProvider) allowRateLimit() bool {
 	tokensToAdd := int(elapsed / p.rateInterval)
 	if tokensToAdd > 0 {
 		if tokensToAdd > p.rateLimitTokens {
-			; // cap at rateLimit, do nothing since rateLimitTokens already reflects the cap
+			// cap at rateLimit, do nothing since rateLimitTokens already reflects the cap
 		} else {
 			p.rateLimitTokens = p.rateLimitTokens + tokensToAdd
 		}

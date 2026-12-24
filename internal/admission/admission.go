@@ -10,12 +10,12 @@ import (
 // TokenBucket is a token bucket rate limiter per tenant.
 // It controls the rate at which calls can be accepted from a given tenant.
 type TokenBucket struct {
-	mu        sync.Mutex
-	rate      float64        // tokens per second
-	capacity  float64        // maximum tokens stored
-	tokens    float64        // current tokens
-	lastRefill time.Time      // last time tokens were refilled
-	tenantID  string         // tenant identifier
+	mu         sync.Mutex
+	rate       float64   // tokens per second
+	capacity   float64   // maximum tokens stored
+	tokens     float64   // current tokens
+	lastRefill time.Time // last time tokens were refilled
+	tenantID   string    // tenant identifier
 }
 
 // NewTokenBucket creates a new token bucket for the given tenant with the specified rate and capacity.
@@ -72,9 +72,9 @@ type TenantAdmission struct {
 func NewTenantAdmission(maxQueueSize int) *TenantAdmission {
 	return &TenantAdmission{
 		maxQueueSize: maxQueueSize,
-		buckets:    make(map[string]*TokenBucket),
-		priorities: make(map[string]float64),
-		pending:    make(map[string][]types.Call),
+		buckets:      make(map[string]*TokenBucket),
+		priorities:   make(map[string]float64),
+		pending:      make(map[string][]types.Call),
 	}
 }
 
@@ -96,7 +96,7 @@ func (ta *TenantAdmission) CheckAdmission(tenantID string, call types.Call) (boo
 	// Ensure tenant has configuration
 	if _, ok := ta.buckets[tenantID]; !ok {
 		ta.buckets[tenantID] = NewTokenBucket(tenantID, 10, 100) // default: 10 tokens/sec, capacity 100
-		ta.priorities[tenantID] = 1.0 // default priority
+		ta.priorities[tenantID] = 1.0                            // default priority
 	}
 
 	// Check token bucket

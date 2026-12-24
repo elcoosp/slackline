@@ -18,7 +18,7 @@ type Call struct {
 	Deferrable     bool
 }
 
-// Mode represents the execution mode: Realtime or Batch.
+// Mode represents the execution mode: Realtime, Batch or Reject.
 type Mode uint8
 
 const (
@@ -26,7 +26,24 @@ const (
 	Realtime Mode = iota
 	// Batch mode defers the call to batch processing for cheaper cost.
 	Batch
+	// Reject mode refuses the call because no mode can meet the deadline.
+	Reject
 )
+
+// String returns the wire name of the mode. It is always a safe token
+// (lowercase ASCII) so it can be placed in HTTP headers without sanitizing.
+func (m Mode) String() string {
+	switch m {
+	case Realtime:
+		return "realtime"
+	case Batch:
+		return "batch"
+	case Reject:
+		return "reject"
+	default:
+		return "unknown"
+	}
+}
 
 // Decision represents the scheduler's decision for a call.
 type Decision struct {

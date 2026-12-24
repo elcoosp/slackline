@@ -46,9 +46,9 @@ func singleSweep(deadlineTightness, stepError, priority float64) SweepResult {
 	deadline := time.Now().Add(time.Duration(deadlineSeconds * float64(time.Second)))
 
 	call := types.Call{
-		TaskID:        "sweep-task",
-		Step:          1,
-		Deferrable:    true,
+		TaskID:         "sweep-task",
+		Step:           1,
+		Deferrable:     true,
 		IdempotencyKey: "sweep-id",
 	}
 
@@ -82,11 +82,11 @@ func singleSweep(deadlineTightness, stepError, priority float64) SweepResult {
 
 	return SweepResult{
 		DeadlineTightness: deadlineTightness,
-		StepError:           stepError,
-		Priority:            priority,
-		Cost:                cost,
-		SLOViolation:        sloViolation,
-		Mode:                decision.Mode,
+		StepError:         stepError,
+		Priority:          priority,
+		Cost:              cost,
+		SLOViolation:      sloViolation,
+		Mode:              decision.Mode,
 	}
 }
 

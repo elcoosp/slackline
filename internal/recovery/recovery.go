@@ -120,11 +120,11 @@ func (r *Recovery) Reconcile() (map[string]types.Decision, error) {
 // isHigherPriority returns true if recType1 has higher priority than recType2.
 func isHigherPriority(recType1, recType2 string) bool {
 	priorityOrder := map[string]int{
-		"call":    4,
-		"shed":    3,
-		"defer":   2,
-		"rescue":  1,
-		"reject":  0,
+		"call":   4,
+		"shed":   3,
+		"defer":  2,
+		"rescue": 1,
+		"reject": 0,
 	}
 
 	p1, ok1 := priorityOrder[recType1]
