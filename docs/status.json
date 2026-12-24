@@ -163,12 +163,17 @@
     },
     {
       "id": "SL-P3-03",
-      "status": "planned",
+      "status": "done",
       "gate": "G3",
       "deps": [
         "SL-P3-02"
       ],
-      "evidence": null
+      "evidence": [
+        "internal/estimate: log-linear quantile sketch with alpha relative error; test proves error \u003c= alpha on log-uniform 10k sample",
+        "sliding-window estimator per (provider, size class); cold-start returns configured conservative prior",
+        "sketch Encode/Decode validated (bad buffers rejected)",
+        "internal/scheduler: Decide/Rote use measured quantiles + dispatcher; observed latencies fed back into estimator"
+      ]
     },
     {
       "id": "SL-P4-01",
