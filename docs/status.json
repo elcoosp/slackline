@@ -264,12 +264,17 @@
     },
     {
       "id": "SL-P6-01",
-      "status": "planned",
+      "status": "done",
       "gate": "G6",
       "deps": [
         "SL-P5-03"
       ],
-      "evidence": null
+      "evidence": [
+        "bench/ledger.jsonl rows with commit/go/os/arch/cpu/cmd/metric/value/unit produced by slackline bench",
+        "bench/claims.json binds 7 claims to metrics with min/max thresholds and a README ledger block",
+        "tools/claims validator: metric existence, threshold bounds, README ledger block presence; test green",
+        "README measured-performance table is ledger-backed; claims: all ledger-backed"
+      ]
     },
     {
       "id": "SL-P6-02",

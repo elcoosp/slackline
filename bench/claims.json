@@ -1,0 +1,9 @@
+[
+  { "id": "decision-throughput", "metric": "decision_throughput", "min": 20000, "doc": "README.md" },
+  { "id": "service-p99", "metric": "loadgen_service_p99", "max": 1.0, "doc": "README.md" },
+  { "id": "group-commit-p99", "metric": "journal_group_commit_p99", "max": 15.0, "doc": "README.md" },
+  { "id": "open-loop-throughput", "metric": "loadgen_throughput", "min": 15000, "doc": "README.md" },
+  { "id": "loadgen-p99-arrival", "metric": "loadgen_p99_added", "doc": "README.md" },
+  { "id": "loadgen-p999-arrival", "metric": "loadgen_p999_added", "doc": "README.md" },
+  { "id": "append-sync-p99", "metric": "journal_append_sync_p99", "max": 50.0, "doc": "README.md" }
+]
