@@ -1,138 +1,321 @@
+// Package admission controls per-tenant call admission with virtual-clock
+// token buckets and a bounded priority queue. Interactive calls always
+// outrank deferrable ones (invariant I4); deferrable work is delayed in the
+// queue instead of consuming interactive headroom.
 package admission
 
 import (
+	"container/heap"
+	"errors"
 	"sync"
-	"time"
 
 	"github.com/elcoosp/slackline/internal/clock"
-	"github.com/elcoosp/slackline/internal/types"
+	"github.com/elcoosp/slackline/internal/journal"
 )
 
-// TokenBucket is a token bucket rate limiter per tenant.
-// It controls the rate at which calls can be accepted from a given tenant.
-type TokenBucket struct {
-	mu         sync.Mutex
-	rate       float64     // tokens per second
-	capacity   float64     // maximum tokens stored
-	tokens     float64     // current tokens
-	lastRefill time.Time   // last time tokens were refilled
-	tenantID   string      // tenant identifier
-	clock      clock.Clock // injected time source
+// Defaults.
+const (
+	DefaultMaxTenants = 256
+	DefaultMaxQueue   = 1024
+	DefaultRate       = 10
+	DefaultBurst      = 10
+)
+
+// TenantConfig configures one tenant's bucket.
+type TenantConfig struct {
+	// Rate is tokens per second. Zero or negative disables the rate limit.
+	Rate float64
+	// Burst is the bucket capacity; zero means DefaultBurst when Rate > 0.
+	Burst float64
 }
 
-// NewTokenBucket creates a new token bucket for the given tenant with the specified rate and capacity.
-func NewTokenBucket(tenantID string, rate float64, capacity float64) *TokenBucket {
-	c := clock.NewReal()
-	return &TokenBucket{
-		tenantID:   tenantID,
-		rate:       rate,
-		capacity:   capacity,
-		tokens:     capacity,
-		lastRefill: c.Now(),
-		clock:      c,
+// Config configures the admission controller.
+type Config struct {
+	Tenants    map[string]TenantConfig
+	Default    TenantConfig
+	MaxTenants int
+	MaxQueue   int
+	Clock      clock.Clock
+	Journal    *journal.Journal
+}
+
+// Request is one call asking for admission.
+type Request struct {
+	IdempotencyKey  string
+	Tenant          string
+	TaskID          string
+	Deferrable      bool
+	LatestSafeStart int64 // unix nanos; zero means no bound
+}
+
+// Outcome enumerates admission results.
+type Outcome string
+
+// Outcomes.
+const (
+	Accepted Outcome = "accepted"
+	Queued   Outcome = "queued"
+	Deferred Outcome = "deferred"
+	Shed     Outcome = "shed"
+	Expired  Outcome = "expired"
+)
+
+// Result reports what happened to a submission.
+type Result struct {
+	Outcome Outcome
+	Reason  string
+	Depth   int
+}
+
+// Grant is a queued request released to a token.
+type Grant struct {
+	Request Request
+	At      int64
+}
+
+type entry struct {
+	req      Request
+	seq      uint64
+	index    int
+	class    int // 0 interactive, 1 deferrable
+	deadline int64
+}
+
+// requestHeap orders interactive entries before deferrable entries, then by
+// latest-safe-start, then by arrival order.
+type requestHeap []*entry
+
+func (h requestHeap) Len() int { return len(h) }
+func (h requestHeap) Less(i, j int) bool {
+	if h[i].class != h[j].class {
+		return h[i].class < h[j].class
 	}
+	di, dj := h[i].deadline, h[j].deadline
+	if di == 0 {
+		di = 1<<62 - 1
+	}
+	if dj == 0 {
+		dj = 1<<62 - 1
+	}
+	if di != dj {
+		return di < dj
+	}
+	return h[i].seq < h[j].seq
+}
+func (h requestHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+func (h *requestHeap) Push(x any) {
+	e := x.(*entry)
+	e.index = len(*h)
+	*h = append(*h, e)
+}
+func (h *requestHeap) Pop() any {
+	old := *h
+	n := len(old)
+	e := old[n-1]
+	old[n-1] = nil
+	e.index = -1
+	*h = old[:n-1]
+	return e
 }
 
-// Allow checks if a token can be taken from the bucket.
-// It returns true if the token was successfully taken, false otherwise.
-// The method is thread-safe.
-func (tb *TokenBucket) Allow() bool {
-	tb.mu.Lock()
-	defer tb.mu.Unlock()
+type bucket struct {
+	rate   float64
+	burst  float64
+	tokens float64
+	last   int64
+}
 
-	now := tb.clock.Now()
-	elapsed := now.Sub(tb.lastRefill).Seconds()
+func newBucket(cfg TenantConfig, now int64) *bucket {
+	rate := cfg.Rate
+	burst := cfg.Burst
+	if rate > 0 && burst <= 0 {
+		burst = DefaultBurst
+	}
+	return &bucket{rate: rate, burst: burst, tokens: burst, last: now}
+}
 
-	// Refill tokens based on elapsed time
-	if elapsed > 0 {
-		tb.tokens = tb.tokens + elapsed*tb.rate
-		if tb.tokens > tb.capacity {
-			tb.tokens = tb.capacity
+func (b *bucket) allow(now int64) bool {
+	if b.rate <= 0 {
+		return true
+	}
+	if now > b.last {
+		b.tokens += float64(now-b.last) / 1e9 * b.rate
+		if b.tokens > b.burst {
+			b.tokens = b.burst
 		}
-		tb.lastRefill = now
+		b.last = now
 	}
-
-	if tb.tokens >= 1 {
-		tb.tokens--
+	if b.tokens >= 1 {
+		b.tokens--
 		return true
 	}
 	return false
 }
 
-// TenantAdmission controls admission for a specific tenant with priority-based scheduling.
-type TenantAdmission struct {
-	mu sync.Mutex
-	// buckets holds the token buckets per tenant
-	buckets map[string]*TokenBucket
-	// priorities holds the priority per tenant
-	priorities map[string]float64
-	// maxQueueSize is the maximum number of pending calls per tenant
-	maxQueueSize int
-	// pending holds the pending calls per tenant
-	pending map[string][]types.Call
+// Admission is the admission controller. It is safe for concurrent use.
+type Admission struct {
+	mu       sync.Mutex
+	cfg      Config
+	buckets  map[string]*bucket
+	queue    requestHeap
+	seq      uint64
+	coalesce map[string]bool
 }
 
-// NewTenantAdmission creates a new TenantAdmission controller.
-func NewTenantAdmission(maxQueueSize int) *TenantAdmission {
-	return &TenantAdmission{
-		maxQueueSize: maxQueueSize,
-		buckets:      make(map[string]*TokenBucket),
-		priorities:   make(map[string]float64),
-		pending:      make(map[string][]types.Call),
+// New validates cfg and returns an Admission controller.
+func New(cfg Config) (*Admission, error) {
+	if cfg.Clock == nil {
+		return nil, errors.New("admission: nil clock")
 	}
-}
-
-// SetTenantConfig sets the rate limit and priority for a tenant.
-func (ta *TenantAdmission) SetTenantConfig(tenantID string, rate float64, capacity float64, priority float64) {
-	ta.mu.Lock()
-	defer ta.mu.Unlock()
-	ta.buckets[tenantID] = NewTokenBucket(tenantID, rate, capacity)
-	ta.priorities[tenantID] = priority
-}
-
-// CheckAdmission checks if a call from the given tenant should be admitted.
-// It returns true if the call should be admitted, false if it should be shed.
-// It also records a journal entry for the decision.
-func (ta *TenantAdmission) CheckAdmission(tenantID string, call types.Call) (bool, string) {
-	ta.mu.Lock()
-	defer ta.mu.Unlock()
-
-	// Ensure tenant has configuration
-	if _, ok := ta.buckets[tenantID]; !ok {
-		ta.buckets[tenantID] = NewTokenBucket(tenantID, 10, 100) // default: 10 tokens/sec, capacity 100
-		ta.priorities[tenantID] = 1.0                            // default priority
+	if cfg.MaxTenants <= 0 {
+		cfg.MaxTenants = DefaultMaxTenants
 	}
-
-	// Check token bucket
-	tb := ta.buckets[tenantID]
-	if !tb.Allow() {
-		// Shed: no tokens available
-		_ = recordAdmission(tenantID, call, "shed", "rate limit exceeded")
-		return false, "shed"
+	if cfg.MaxQueue <= 0 {
+		cfg.MaxQueue = DefaultMaxQueue
 	}
-
-	// Admit the call
-	_ = recordAdmission(tenantID, call, "admit", "accepted")
-	return true, "admit"
+	if cfg.Default.Rate == 0 && cfg.Default.Burst == 0 {
+		cfg.Default = TenantConfig{Rate: DefaultRate, Burst: DefaultBurst}
+	}
+	a := &Admission{
+		cfg:      cfg,
+		buckets:  make(map[string]*bucket),
+		coalesce: make(map[string]bool),
+	}
+	for tenant, tc := range cfg.Tenants {
+		a.buckets[tenant] = newBucket(tc, cfg.Clock.Now().UnixNano())
+	}
+	return a, nil
 }
 
-// Priority returns the priority score for a tenant.
-// Higher priority tenants are served first.
-func (ta *TenantAdmission) Priority(tenantID string) float64 {
-	ta.mu.Lock()
-	defer ta.mu.Unlock()
-	if p, ok := ta.priorities[tenantID]; ok {
-		return p
+// Submit asks for admission of one call.
+func (a *Admission) Submit(req Request) Result {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.cfg.Clock.Now().UnixNano()
+	b := a.bucketLocked(req.Tenant, now)
+	if b == nil {
+		a.recordLocked(journal.TypeAdmission, req, "shed", "tenant cap reached")
+		return Result{Outcome: Shed, Reason: "tenant cap reached"}
 	}
-	return 1.0 // default priority
+	if b.allow(now) {
+		a.recordLocked(journal.TypeAdmission, req, "accepted", "token granted")
+		return Result{Outcome: Accepted, Reason: "token granted"}
+	}
+	if req.LatestSafeStart != 0 && now > req.LatestSafeStart {
+		a.recordLocked(journal.TypeReject, req, "shed", "latest safe start missed")
+		return Result{Outcome: Shed, Reason: "latest safe start missed"}
+	}
+	if len(a.queue) >= a.cfg.MaxQueue {
+		a.recordLocked(journal.TypeAdmission, req, "shed", "queue full")
+		return Result{Outcome: Shed, Reason: "queue full"}
+	}
+	if req.IdempotencyKey != "" && a.coalesce[req.IdempotencyKey] {
+		a.recordLocked(journal.TypeDefer, req, "coalesced", "duplicate queued key")
+		return Result{Outcome: Deferred, Reason: "coalesced", Depth: len(a.queue)}
+	}
+	a.seq++
+	class := 0
+	if req.Deferrable {
+		class = 1
+	}
+	heap.Push(&a.queue, &entry{req: req, seq: a.seq, class: class, deadline: req.LatestSafeStart})
+	if req.IdempotencyKey != "" {
+		a.coalesce[req.IdempotencyKey] = true
+	}
+	if req.Deferrable {
+		a.recordLocked(journal.TypeDefer, req, "deferred", "no tokens; interactive first")
+		return Result{Outcome: Deferred, Reason: "no tokens; interactive first", Depth: len(a.queue)}
+	}
+	a.recordLocked(journal.TypeAdmission, req, "queued", "no tokens; interactive priority")
+	return Result{Outcome: Queued, Reason: "no tokens; interactive priority", Depth: len(a.queue)}
 }
 
-// recordAdmission writes a journal record for the admission decision.
-func recordAdmission(tenantID string, call types.Call, recordType, reason string) error {
-	// In a full implementation, this would write to the journal
-	_ = tenantID
-	_ = call
-	_ = recordType
-	_ = reason
-	return nil
+// Drain releases up to max queued requests that can consume a token, in
+// priority order. Entries past their latest-safe-start are expired.
+func (a *Admission) Drain(max int) []Grant {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.cfg.Clock.Now().UnixNano()
+	var grants []Grant
+	if max <= 0 {
+		max = len(a.queue)
+	}
+	var skipped []*entry
+	for len(a.queue) > 0 && len(grants) < max {
+		e := heap.Pop(&a.queue).(*entry)
+		if e.deadline != 0 && now > e.deadline {
+			delete(a.coalesce, e.req.IdempotencyKey)
+			a.recordLocked(journal.TypeReject, e.req, "expired", "latest safe start missed while queued")
+			continue
+		}
+		b := a.buckets[e.req.Tenant]
+		if b == nil || !b.allow(now) {
+			skipped = append(skipped, e)
+			if e.class == 0 {
+				// Never let a deferrable call jump ahead of a waiting
+				// interactive call (invariant I4).
+				break
+			}
+			continue
+		}
+		delete(a.coalesce, e.req.IdempotencyKey)
+		a.recordLocked(journal.TypeAdmission, e.req, "accepted", "queued call released")
+		grants = append(grants, Grant{Request: e.req, At: now})
+	}
+	for _, e := range skipped {
+		a.queue = append(a.queue, e)
+		e.index = len(a.queue) - 1
+	}
+	heap.Init(&a.queue)
+	return grants
+}
+
+// Pending returns how many requests are queued.
+func (a *Admission) Pending() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.queue)
+}
+
+// TenantCount returns how many tenants have buckets (configured + admitted).
+func (a *Admission) TenantCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.buckets)
+}
+
+func (a *Admission) bucketLocked(tenant string, now int64) *bucket {
+	if b, ok := a.buckets[tenant]; ok {
+		return b
+	}
+	if len(a.buckets) >= a.cfg.MaxTenants {
+		return nil
+	}
+	cfg := a.cfg.Default
+	if tc, ok := a.cfg.Tenants[tenant]; ok {
+		cfg = tc
+	}
+	b := newBucket(cfg, now)
+	a.buckets[tenant] = b
+	return b
+}
+
+func (a *Admission) recordLocked(typ journal.RecordType, req Request, outcome, reason string) {
+	if a.cfg.Journal == nil {
+		return
+	}
+	_, _ = a.cfg.Journal.Append(journal.Record{
+		Type:           typ,
+		At:             a.cfg.Clock.Now().UnixNano(),
+		IdempotencyKey: req.IdempotencyKey,
+		ClientID:       req.TaskID,
+		TaskID:         req.TaskID,
+		Tenant:         req.Tenant,
+		Reason:         outcome + ": " + reason,
+		Payload:        map[string]any{"outcome": outcome, "reason": reason},
+	})
 }
