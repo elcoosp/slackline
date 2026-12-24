@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"sync"
 	"time"
@@ -109,16 +110,16 @@ func NewSimulated(cfg Config, clk clock.Clock) (*Simulated, error) {
 	if clk == nil {
 		return nil, fmt.Errorf("%w: nil clock", ErrInvalidConfig)
 	}
-	if cfg.FailureChance < 0 || cfg.FailureChance > 1 {
+	if math.IsNaN(cfg.FailureChance) || math.IsInf(cfg.FailureChance, 0) || cfg.FailureChance < 0 || cfg.FailureChance > 1 {
 		return nil, fmt.Errorf("%w: failure chance %v outside [0,1]", ErrInvalidConfig, cfg.FailureChance)
 	}
-	if cfg.RateLimit < 0 {
-		return nil, fmt.Errorf("%w: negative rate limit", ErrInvalidConfig)
+	if math.IsNaN(cfg.RateLimit) || math.IsInf(cfg.RateLimit, 0) || cfg.RateLimit < 0 {
+		return nil, fmt.Errorf("%w: invalid rate limit %v", ErrInvalidConfig, cfg.RateLimit)
 	}
-	if err := validateFractions("price", priceFractions(cfg.Prices)); err != nil {
+	if err := validatePrices(cfg.Prices); err != nil {
 		return nil, err
 	}
-	if err := validateFractions("latency", latencyFractions(cfg.Latencies)); err != nil {
+	if err := validateLatencies(cfg.Latencies); err != nil {
 		return nil, err
 	}
 	seed := cfg.Seed
@@ -129,10 +130,14 @@ func NewSimulated(cfg Config, clk clock.Clock) (*Simulated, error) {
 	if cfg.RateLimit > 0 && burst <= 0 {
 		burst = 1
 	}
+	prices := append([]PricePoint(nil), cfg.Prices...)
+	lats := append([]LatencyPoint(nil), cfg.Latencies...)
+	cfg.Prices = nil
+	cfg.Latencies = nil
 	s := &Simulated{
 		cfg:    cfg,
-		prices: append([]PricePoint(nil), cfg.Prices...),
-		lats:   append([]LatencyPoint(nil), cfg.Latencies...),
+		prices: prices,
+		lats:   lats,
 		rng:    rand.New(rand.NewSource(seed)),
 		bucket: bucket{rate: cfg.RateLimit, burst: burst, tokens: burst},
 		ledger: make(map[string]float64),
@@ -142,20 +147,26 @@ func NewSimulated(cfg Config, clk clock.Clock) (*Simulated, error) {
 	return s, nil
 }
 
-func priceFractions(pts []PricePoint) []float64 {
-	out := make([]float64, len(pts))
+func validatePrices(pts []PricePoint) error {
+	fs := make([]float64, len(pts))
 	for i, p := range pts {
-		out[i] = p.Fraction
+		if math.IsNaN(p.Price) || math.IsInf(p.Price, 0) || p.Price < 0 {
+			return fmt.Errorf("%w: price[%d]=%v invalid", ErrInvalidConfig, i, p.Price)
+		}
+		fs[i] = p.Fraction
 	}
-	return out
+	return validateFractions("price", fs)
 }
 
-func latencyFractions(pts []LatencyPoint) []float64 {
-	out := make([]float64, len(pts))
+func validateLatencies(pts []LatencyPoint) error {
+	fs := make([]float64, len(pts))
 	for i, p := range pts {
-		out[i] = p.Fraction
+		if p.Duration < 0 {
+			return fmt.Errorf("%w: latency[%d]=%v must be non-negative", ErrInvalidConfig, i, p.Duration)
+		}
+		fs[i] = p.Fraction
 	}
-	return out
+	return validateFractions("latency", fs)
 }
 
 func validateFractions(kind string, fs []float64) error {
@@ -164,7 +175,7 @@ func validateFractions(kind string, fs []float64) error {
 	}
 	prev := 0.0
 	for i, f := range fs {
-		if f < 0 || f > 1 {
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 1 {
 			return fmt.Errorf("%w: %s fraction[%d]=%v outside [0,1]", ErrInvalidConfig, kind, i, f)
 		}
 		if i > 0 && f < prev {
@@ -220,8 +231,12 @@ func (s *Simulated) CallAt(ctx context.Context, at time.Time, call types.Call) (
 	latency := s.sampleLatencyLocked()
 	s.mu.Unlock()
 
-	if dl, ok := ctx.Deadline(); ok && now.Add(latency).After(dl) {
-		return CallResult{}, fmt.Errorf("%w: deadline %v earlier than finish %v", ErrContextCancelled, dl, now.Add(latency))
+	finish := now.Add(latency)
+	if err := ctx.Err(); err != nil {
+		return CallResult{}, fmt.Errorf("%w: %w", ErrContextCancelled, err)
+	}
+	if dl, ok := ctx.Deadline(); ok && !finish.Before(dl) {
+		return CallResult{}, fmt.Errorf("%w: deadline %v not after finish %v", ErrContextCancelled, dl, finish)
 	}
 
 	s.mu.Lock()
@@ -234,7 +249,7 @@ func (s *Simulated) CallAt(ctx context.Context, at time.Time, call types.Call) (
 		Cost:           price,
 		Latency:        latency,
 		StartedAt:      now,
-		FinishedAt:     now.Add(latency),
+		FinishedAt:     finish,
 	}, nil
 }
 
@@ -247,9 +262,10 @@ func (s *Simulated) allowLocked(now time.Time) bool {
 		b.last = now
 	}
 	if elapsed := now.Sub(b.last); elapsed > 0 {
-		b.tokens += elapsed.Seconds() * b.rate
-		if b.tokens > b.burst {
+		if add := elapsed.Seconds() * b.rate; add >= b.burst-b.tokens {
 			b.tokens = b.burst
+		} else {
+			b.tokens += add
 		}
 		b.last = now
 	}
@@ -264,7 +280,7 @@ func (s *Simulated) samplePriceLocked() float64 {
 	if len(s.prices) == 0 {
 		return 0
 	}
-	u := s.rng.Float64()
+	u := 1 - s.rng.Float64()
 	for _, p := range s.prices {
 		if u <= p.Fraction {
 			return p.Price
@@ -277,7 +293,7 @@ func (s *Simulated) sampleLatencyLocked() time.Duration {
 	if len(s.lats) == 0 {
 		return 0
 	}
-	u := s.rng.Float64()
+	u := 1 - s.rng.Float64()
 	for _, p := range s.lats {
 		if u <= p.Fraction {
 			return p.Duration

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"sync"
 	"testing"
 	"time"
 
@@ -348,5 +349,165 @@ func TestInvariantI3CostEqualsLedger(t *testing.T) {
 				t.Fatalf("seed %d key %s: outcomes %v != ledgers %v+%v", seed, k, byKey[k], v, bt.Ledger()[k])
 			}
 		}
+	}
+}
+
+func TestSubmitErrorOutcomeIsMarkedRejected(t *testing.T) {
+	c := clock.NewVirtual(t0)
+	rt := fixedProvider(t, "rt", types.Realtime, time.Millisecond, 0.05, 1, c, 1)
+	bt := fixedProvider(t, "bt", types.Batch, time.Millisecond, 0.01, 0, c, 1)
+	d, err := New(Config{BreakerThreshold: 1, BreakerBase: time.Hour}, c, rt, bt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := types.Decision{Mode: types.Realtime, Reason: "rt"}
+	outs, err := d.Submit(context.Background(), types.Call{IdempotencyKey: "k"}, t0.Add(time.Hour), dec)
+	if !errors.Is(err, provider.ErrProviderFailure) || len(outs) != 1 || !outs[0].Rejected {
+		t.Fatalf("provider failure: outs=%+v err=%v, want one rejected outcome", outs, err)
+	}
+	outs, err = d.Submit(context.Background(), types.Call{IdempotencyKey: "k2"}, t0.Add(time.Hour), dec)
+	if !errors.Is(err, ErrCircuitOpen) || len(outs) != 1 || !outs[0].Rejected {
+		t.Fatalf("circuit open: outs=%+v err=%v, want one rejected outcome", outs, err)
+	}
+}
+
+func TestRescueSkippedAtOrPastDeadline(t *testing.T) {
+	c := clock.NewVirtual(t0)
+	rt := fixedProvider(t, "rt", types.Realtime, 20*time.Millisecond, 0.05, 0, c, 1)
+	bt := fixedProvider(t, "bt", types.Batch, 300*time.Millisecond, 0.01, 0, c, 1)
+	d, err := New(Config{MaxBatch: 64, MaxAge: time.Hour}, c, rt, bt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := types.Decision{Mode: types.Batch, RescueAt: t0.Add(100 * time.Millisecond), Reason: "defer"}
+	call := types.Call{IdempotencyKey: "k"}
+	if _, err := d.Submit(context.Background(), call, t0.Add(50*time.Millisecond), dec); err != nil {
+		t.Fatal(err)
+	}
+	c.Advance(100 * time.Millisecond)
+	outs := d.Flush(context.Background())
+	if len(outs) != 1 {
+		t.Fatalf("flush returned %d outcomes", len(outs))
+	}
+	got := outs[0]
+	if got.Rescued || got.Delivered != types.Batch {
+		t.Fatalf("outcome = %+v, want unrescued batch", got)
+	}
+	if rt.TotalCost() != 0 {
+		t.Fatalf("realtime charged %v for a rescue past the deadline", rt.TotalCost())
+	}
+	if want := t0.Add(400 * time.Millisecond); !c.Now().Equal(want) {
+		t.Fatalf("clock = %v, want %v", c.Now(), want)
+	}
+}
+
+func TestBreakerBackoffSaturatesInsteadOfOverflowing(t *testing.T) {
+	c := clock.NewVirtual(t0)
+	rt := fixedProvider(t, "rt", types.Realtime, time.Millisecond, 0.05, 1, c, 1)
+	bt := fixedProvider(t, "bt", types.Batch, time.Millisecond, 0.01, 0, c, 1)
+	const huge = time.Duration(1) << 62
+	d, err := New(Config{BreakerThreshold: 1, BreakerBase: huge, BreakerMax: huge}, c, rt, bt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := types.Decision{Mode: types.Realtime, Reason: "rt"}
+	if _, err := d.Submit(context.Background(), types.Call{IdempotencyKey: "k"}, time.Time{}, dec); err == nil {
+		t.Fatal("expected failure")
+	}
+	b := d.breakers["rt"]
+	if !b.openUntil.After(c.Now()) {
+		t.Fatalf("first openUntil %v is not after now %v", b.openUntil, c.Now())
+	}
+	c.Advance(b.openUntil.Sub(c.Now()))
+	if _, err := d.Submit(context.Background(), types.Call{IdempotencyKey: "k2"}, time.Time{}, dec); err == nil {
+		t.Fatal("expected second failure")
+	}
+	b = d.breakers["rt"]
+	if !b.openUntil.After(c.Now()) {
+		t.Fatalf("backoff overflow closed the breaker: openUntil=%v now=%v", b.openUntil, c.Now())
+	}
+	if b.backoff > d.cfg.BreakerMax {
+		t.Fatalf("backoff %v exceeds max %v", b.backoff, d.cfg.BreakerMax)
+	}
+}
+
+func TestConcurrentSubmitDoesNotLoseOutcomes(t *testing.T) {
+	c := clock.NewVirtual(t0)
+	rt := fixedProvider(t, "rt", types.Realtime, time.Millisecond, 0.05, 0, c, 1)
+	bt := fixedProvider(t, "bt", types.Batch, 2*time.Millisecond, 0.01, 0, c, 1)
+	var sinkMu sync.Mutex
+	var events []Event
+	d, err := New(Config{
+		MaxBatch: 4,
+		MaxAge:   time.Hour,
+		Sink: func(e Event) {
+			sinkMu.Lock()
+			events = append(events, e)
+			sinkMu.Unlock()
+		},
+	}, c, rt, bt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const workers, perWorker = 8, 40
+	ctx := context.Background()
+	dec := types.Decision{Mode: types.Batch, RescueAt: t0.Add(time.Hour), Reason: "defer"}
+	var wg sync.WaitGroup
+	outcomes := make(chan Outcome, workers*perWorker)
+	errs := make(chan error, workers*perWorker)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				key := fmt.Sprintf("w%d-k%d", w, i)
+				out, subErr := d.Submit(ctx, types.Call{IdempotencyKey: key}, t0.Add(time.Hour), dec)
+				if subErr != nil {
+					errs <- subErr
+					continue
+				}
+				for _, o := range out {
+					if !o.Queued && !o.Rejected {
+						outcomes <- o
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	for _, o := range d.FlushAll(ctx) {
+		if !o.Queued && !o.Rejected {
+			outcomes <- o
+		}
+	}
+	close(outcomes)
+	close(errs)
+	for err := range errs {
+		t.Fatalf("submit failed: %v", err)
+	}
+	seen := make(map[string]int, workers*perWorker)
+	var recorded float64
+	for o := range outcomes {
+		seen[o.IdempotencyKey]++
+		recorded += o.Cost
+	}
+	if len(seen) != workers*perWorker {
+		t.Fatalf("unique outcomes = %d, want %d", len(seen), workers*perWorker)
+	}
+	for k, n := range seen {
+		if n != 1 {
+			t.Fatalf("key %s delivered %d times", k, n)
+		}
+	}
+	if total := rt.TotalCost() + bt.TotalCost(); math.Abs(recorded-total) > 1e-9 {
+		t.Fatalf("recorded cost %v != provider charges %v", recorded, total)
+	}
+	if d.QueueLen() != 0 {
+		t.Fatalf("queue len = %d, want 0", d.QueueLen())
+	}
+	sinkMu.Lock()
+	defer sinkMu.Unlock()
+	if len(events) == 0 {
+		t.Fatal("sink received no events")
 	}
 }
