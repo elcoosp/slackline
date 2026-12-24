@@ -221,12 +221,17 @@
     },
     {
       "id": "SL-P5-01",
-      "status": "planned",
+      "status": "done",
       "gate": "G5",
       "deps": [
         "SL-P4-03"
       ],
-      "evidence": null
+      "evidence": [
+        "internal/chaos rewritten: seeded brownout (provider FailureChance), forward clock jumps and ignored backward jumps, breaker",
+        "journal sync fault injection (SetSyncFunc) simulates ENOSPC; provider is never called when intent sync fails",
+        "I1 (one delivered per key), I2 (every submitted call terminal), I3 (journal cost == provider ledger), I4 (no deferrable grant while interactive waits)",
+        "TestChaosBrownoutAndClockJumps500SeededRuns green; reproducible by seed; TestDiskFullFaultInjection 200 runs green"
+      ]
     },
     {
       "id": "SL-P5-02",

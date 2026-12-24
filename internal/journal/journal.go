@@ -183,6 +183,18 @@ func (j *Journal) Sync() error {
 	return j.syncLocked()
 }
 
+// SetSyncFunc replaces the platform sync function. It exists so chaos tests and
+// fault injectors can simulate ENOSPC or EIO without touching the filesystem.
+func (j *Journal) SetSyncFunc(fn func(*os.File) error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if fn == nil {
+		j.syncFn = platformSync
+		return
+	}
+	j.syncFn = fn
+}
+
 // SyncCount returns how many syncs were issued (used by tests and metrics).
 func (j *Journal) SyncCount() int {
 	j.mu.Lock()

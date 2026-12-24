@@ -1,209 +1,364 @@
+// Package chaos runs seeded fault-injection scenarios that check invariants
+// I1–I4: one delivery per idempotency key, every call terminal, recorded cost
+// equal to provider charges, and interactive work never queued behind
+// deferrable work. Every scenario is reproducible from its seed.
 package chaos
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand"
-	"sync"
-	"sync/atomic"
+	"os"
+	"path/filepath"
 	"time"
 
+	"github.com/elcoosp/slackline/internal/admission"
 	"github.com/elcoosp/slackline/internal/clock"
+	"github.com/elcoosp/slackline/internal/dispatcher"
 	"github.com/elcoosp/slackline/internal/journal"
+	"github.com/elcoosp/slackline/internal/policy"
+	"github.com/elcoosp/slackline/internal/provider"
+	"github.com/elcoosp/slackline/internal/recovery"
 	"github.com/elcoosp/slackline/internal/types"
 )
 
-// ChaosTestRunner runs chaos tests to verify invariants under failure conditions.
-type ChaosTestRunner struct {
-	journal   *journal.Journal
-	policy    types.Policy
-	clock     *clock.Virtual
-	estimates types.Estimates
-	rng       *rand.Rand
+// Epoch is the fixed virtual start time.
+var Epoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// Config configures a chaos campaign.
+type Config struct {
+	Seed int64
+	Runs int
 }
 
-// NewChaosTestRunner creates a new ChaosTestRunner.
-func NewChaosTestRunner(j *journal.Journal, p types.Policy, c *clock.Virtual, e types.Estimates) *ChaosTestRunner {
-	return &ChaosTestRunner{
-		journal:   j,
-		policy:    p,
-		clock:     c,
-		estimates: e,
-		rng:       rand.New(rand.NewSource(1)),
+// Failure records one invariant breach.
+type Failure struct {
+	Run       int
+	Invariant string
+	Detail    string
+}
+
+// Report is the outcome of a campaign.
+type Report struct {
+	Seed     int64
+	Runs     int
+	Failures []Failure
+}
+
+// OK reports whether every run held every invariant.
+func (r Report) OK() bool { return len(r.Failures) == 0 }
+
+func fail(r *Report, run int, inv, detail string) {
+	r.Failures = append(r.Failures, Failure{Run: run, Invariant: inv, Detail: detail})
+}
+
+// Run executes cfg.Runs seeded brownout/clock-jump scenarios.
+func Run(cfg Config) Report {
+	if cfg.Seed == 0 {
+		cfg.Seed = 1
 	}
+	if cfg.Runs <= 0 {
+		cfg.Runs = 500
+	}
+	rep := Report{Seed: cfg.Seed, Runs: cfg.Runs}
+	for i := 0; i < cfg.Runs; i++ {
+		runBrownout(&rep, i)
+	}
+	return rep
 }
 
-// ProviderBrownout tests that invariants hold when a provider returns errors.
-func (c *ChaosTestRunner) ProviderBrownout(iterations int, failureRate float64) (bool, error) {
+func runBrownout(rep *Report, run int) {
+	rng := rand.New(rand.NewSource(rep.Seed*1_000_003 + int64(run)))
+	dir, err := os.MkdirTemp("", "slackline-chaos-*")
+	if err != nil {
+		fail(rep, run, "setup", err.Error())
+		return
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "j.wal")
+	j, err := journal.Open(path, journal.Options{GroupInterval: time.Hour})
+	if err != nil {
+		fail(rep, run, "setup", err.Error())
+		return
+	}
+	clk := clock.NewVirtual(Epoch)
+	rt, err := provider.NewSimulated(provider.Config{
+		Name: "rt", Mode: types.Realtime,
+		Prices:        []provider.PricePoint{{Fraction: 0.5, Price: 0.02}, {Fraction: 1.0, Price: 0.05}},
+		Latencies:     []provider.LatencyPoint{{Fraction: 0.5, Duration: 10 * time.Millisecond}, {Fraction: 1.0, Duration: 80 * time.Millisecond}},
+		FailureChance: 0.25, Seed: rng.Int63(),
+	}, clk)
+	if err != nil {
+		fail(rep, run, "setup", err.Error())
+		return
+	}
+	bt, err := provider.NewSimulated(provider.Config{
+		Name: "bt", Mode: types.Batch,
+		Prices:        []provider.PricePoint{{Fraction: 0.5, Price: 0.005}, {Fraction: 1.0, Price: 0.02}},
+		Latencies:     []provider.LatencyPoint{{Fraction: 0.5, Duration: 40 * time.Millisecond}, {Fraction: 1.0, Duration: 300 * time.Millisecond}},
+		FailureChance: 0.15, Seed: rng.Int63(),
+	}, clk)
+	if err != nil {
+		fail(rep, run, "setup", err.Error())
+		return
+	}
+	disp, err := dispatcher.New(dispatcher.Config{
+		MaxBatch: 4, MaxAge: 100 * time.Millisecond,
+		BreakerThreshold: 2, BreakerBase: 20 * time.Millisecond, BreakerMax: 200 * time.Millisecond,
+		Seed: rng.Int63(),
+	}, clk, rt, bt)
+	if err != nil {
+		fail(rep, run, "setup", err.Error())
+		return
+	}
+	adm, err := admission.New(admission.Config{
+		Clock: clk, MaxQueue: 32,
+		Default: admission.TenantConfig{Rate: 8, Burst: 4},
+		Journal: j,
+	})
+	if err != nil {
+		fail(rep, run, "setup", err.Error())
+		return
+	}
+	pol := policy.New()
+	ctx := context.Background()
+	est := types.Estimates{RealtimeQ: 50 * time.Millisecond, BatchQ: 300 * time.Millisecond, Healthy: true}
 
-	var passed atomic.Int32
-	var wg sync.WaitGroup
+	submitted := make(map[string]bool)
+	accounted := make(map[string]bool)
+	var recordedCost float64
+	var outcomeCost float64
 
-	for i := 0; i < iterations; i++ {
-		wg.Add(1)
-		go func(trial int) {
-			defer wg.Done()
-			if c.brownoutTrial(trial, failureRate) {
-				passed.Add(1)
+	recordResult := func(key, mode, providerID, reason string, cost float64) {
+		outcomeCost += cost
+		_, _ = j.Append(journal.Record{
+			Type: journal.TypeResult, At: clk.Now().UnixNano(), IdempotencyKey: key,
+			Mode: mode, Provider: providerID, Reason: reason, Cost: cost,
+		})
+		accounted[key] = true
+	}
+
+	handleCall := func(call types.Call, task types.Task) {
+		key := call.IdempotencyKey
+		submitted[key] = true
+		dec := pol.Decide(clk.Now(), task, call, est)
+		_, _ = j.Append(journal.Record{
+			Type: journal.TypeIntent, At: clk.Now().UnixNano(), IdempotencyKey: key,
+			TaskID: task.ID, Mode: dec.Mode.String(), Reason: dec.Reason,
+		})
+		if dec.Mode == types.Reject {
+			recordResult(key, dec.Mode.String(), "", dec.Reason, 0)
+			return
+		}
+		outs, err := disp.Submit(ctx, call, task.Deadline, dec)
+		if err != nil && len(outs) == 0 {
+			recordResult(key, dec.Mode.String(), "", "submit failed: "+err.Error(), 0)
+			return
+		}
+		for _, o := range outs {
+			if o.Queued {
+				continue
 			}
-		}(i)
-	}
-
-	wg.Wait()
-
-	successRate := float64(passed.Load()) / float64(iterations)
-	if successRate < 0.95 {
-		return false, fmt.Errorf("brownout test failed: only %.2f%% of trials passed, need >= 95%%", successRate*100)
-	}
-	return true, nil
-}
-
-// brownoutTrial runs a single brownout test trial.
-func (c *ChaosTestRunner) brownoutTrial(trial int, failureRate float64) bool {
-	now := c.clock.Now()
-	call := types.Call{
-		TaskID:         fmt.Sprintf("brownout-%d", trial),
-		Step:           1,
-		Deferrable:     true,
-		IdempotencyKey: fmt.Sprintf("brownout-id-%d", trial),
-	}
-
-	task := types.Task{
-		ID:            fmt.Sprintf("brownout-task-%d", trial),
-		Deadline:      now.Add(5 * time.Second),
-		ExpectedSteps: 3,
-	}
-
-	decision := c.policy.Decide(now, task, call, c.estimates)
-
-	rec := journal.Record{
-		Type:     journal.TypeIntent,
-		ClientID: task.ID,
-		Reason:   decision.Reason,
-		At:       now.UnixNano(),
-	}
-
-	if _, err := c.journal.Append(rec); err != nil {
-		fmt.Printf("Journal record failed: %v\n", err)
-		return false
-	}
-
-	if rand.Float64() < failureRate {
-		if decision.Mode == types.Realtime {
-			if decision.Reason == "" {
-				return false
-			}
+			recordResult(o.IdempotencyKey, o.Delivered.String(), o.ProviderID, "delivered", o.Cost)
 		}
 	}
 
-	return true
+	flushOutcomes := func() {
+		for _, o := range disp.FlushAll(ctx) {
+			recordResult(o.IdempotencyKey, o.Delivered.String(), o.ProviderID, "delivered", o.Cost)
+		}
+	}
+
+	const ops = 24
+	for i := 0; i < ops; i++ {
+		clk.Advance(time.Duration(rng.Intn(80)) * time.Millisecond)
+		if rng.Intn(10) == 0 {
+			before := clk.Now()
+			clk.Advance(-time.Second)
+			if !clk.Now().Equal(before) {
+				fail(rep, run, "clock", "negative advance moved virtual time backwards")
+			}
+		}
+		key := fmt.Sprintf("k-%d", rng.Intn(8))
+		deferrable := rng.Intn(2) == 0
+		deadline := clk.Now().Add(time.Duration(100+rng.Intn(1900)) * time.Millisecond)
+		expected := 1 + rng.Intn(3)
+		task := types.Task{ID: fmt.Sprintf("task-%d", i), Tenant: "t1", Deadline: deadline, ExpectedSteps: expected}
+		call := types.Call{TaskID: task.ID, Step: rng.Intn(expected), IdempotencyKey: key, Deferrable: deferrable}
+
+		res := adm.Submit(admission.Request{
+			IdempotencyKey: key, Tenant: "t1", TaskID: task.ID, Deferrable: deferrable,
+			LatestSafeStart: deadline.UnixNano(),
+		})
+		if res.Outcome == admission.Shed || res.Outcome == admission.Expired {
+			recordResult(key, types.Reject.String(), "", "admission: "+res.Reason, 0)
+			continue
+		}
+		if res.Outcome == admission.Accepted {
+			handleCall(call, task)
+		}
+		if rng.Intn(3) == 0 {
+			grants := adm.Drain(3)
+			postInteractive, _ := adm.PendingClasses()
+			for _, g := range grants {
+				if g.Request.Deferrable && postInteractive > 0 {
+					fail(rep, run, "I4", "deferrable call granted while interactive calls were still waiting")
+				}
+			}
+			for _, g := range grants {
+				gTask := types.Task{ID: g.Request.TaskID, Tenant: g.Request.Tenant, Deadline: time.Unix(0, g.Request.LatestSafeStart), ExpectedSteps: 1}
+				gCall := types.Call{TaskID: g.Request.TaskID, IdempotencyKey: g.Request.IdempotencyKey, Deferrable: g.Request.Deferrable}
+				handleCall(gCall, gTask)
+			}
+		}
+		flushOutcomes()
+	}
+	flushOutcomes()
+	for _, g := range adm.Drain(1000) {
+		gTask := types.Task{ID: g.Request.TaskID, Tenant: g.Request.Tenant, Deadline: time.Unix(0, g.Request.LatestSafeStart), ExpectedSteps: 1}
+		gCall := types.Call{TaskID: g.Request.TaskID, IdempotencyKey: g.Request.IdempotencyKey, Deferrable: g.Request.Deferrable}
+		handleCall(gCall, gTask)
+	}
+	flushOutcomes()
+
+	if err := j.Close(); err != nil {
+		fail(rep, run, "journal", err.Error())
+		return
+	}
+	rec := recovery.New(path)
+	report, err := rec.Reconcile()
+	if err != nil {
+		fail(rep, run, "recovery", err.Error())
+		return
+	}
+
+	// I1: one delivered result per idempotency key, all from submitted keys.
+	for key := range report.Delivered {
+		if !submitted[key] {
+			fail(rep, run, "I1", "delivered key was never submitted: "+key)
+		}
+	}
+	if len(report.Delivered) > len(submitted) {
+		fail(rep, run, "I1", fmt.Sprintf("delivered %d keys for %d submitted", len(report.Delivered), len(submitted)))
+	}
+
+	// I2: every submitted key reached a terminal state.
+	for key := range submitted {
+		if !accounted[key] {
+			fail(rep, run, "I2", "accepted call never became terminal: "+key)
+		}
+	}
+
+	// I3: recorded journal cost == provider-side ledger charges.
+	recordedCost = report.TotalCharge
+	ledger := rt.TotalCost() + bt.TotalCost()
+	if abs(recordedCost-ledger) > 1e-9 {
+		fail(rep, run, "I3", fmt.Sprintf("journal cost %v != provider ledger %v", recordedCost, ledger))
+	}
+	if abs(outcomeCost-ledger) > 1e-9 {
+		fail(rep, run, "I3", fmt.Sprintf("outcome cost %v != provider ledger %v", outcomeCost, ledger))
+	}
 }
 
-// ClockJump tests that invariants hold when the clock jumps forward or backward.
-func (c *ChaosTestRunner) ClockJump(duration time.Duration) error {
-	now := c.clock.Now()
-	c.clock.Advance(duration)
-
-	call := types.Call{
-		TaskID:         "clock-jump-test",
-		Step:           1,
-		Deferrable:     true,
-		IdempotencyKey: "clock-jump-id",
+// RunDiskFull injects ENOSPC on journal syncs: any sync failure must prevent the
+// provider call and keep I1–I3 intact.
+func RunDiskFull(cfg Config) Report {
+	if cfg.Seed == 0 {
+		cfg.Seed = 1
 	}
-
-	task := types.Task{
-		ID:            "clock-jump-task",
-		Deadline:      now.Add(5 * time.Second),
-		ExpectedSteps: 3,
+	if cfg.Runs <= 0 {
+		cfg.Runs = 200
 	}
-
-	decision := c.policy.Decide(c.clock.Now(), task, call, c.estimates)
-
-	if decision.Reason == "" {
-		return errors.New("clock jump: decision missing reason")
-	}
-
-	rec := journal.Record{
-		Type:     journal.TypeIntent,
-		ClientID: task.ID,
-		Reason:   decision.Reason,
-		At:       c.clock.Now().UnixNano(),
-	}
-
-	if _, err := c.journal.Append(rec); err != nil {
-		return fmt.Errorf("journal record failed after clock jump: %w", err)
-	}
-
-	return nil
-}
-
-// DiskFull tests that invariants hold when the journal disk is full.
-func (c *ChaosTestRunner) DiskFull(iterations int) (bool, error) {
-	var passed atomic.Int32
-	var failed atomic.Int32
-
-	var wg sync.WaitGroup
-	for i := 0; i < iterations; i++ {
-		wg.Add(1)
-		go func(trial int) {
-			defer wg.Done()
-			now := c.clock.Now()
-			call := types.Call{
-				TaskID:         fmt.Sprintf("disk-%d", trial),
-				Step:           1,
-				Deferrable:     true,
-				IdempotencyKey: fmt.Sprintf("disk-id-%d", trial),
+	rep := Report{Seed: cfg.Seed, Runs: cfg.Runs}
+	for run := 0; run < cfg.Runs; run++ {
+		rng := rand.New(rand.NewSource(cfg.Seed*7919 + int64(run)))
+		dir, err := os.MkdirTemp("", "slackline-enospc-*")
+		if err != nil {
+			fail(&rep, run, "setup", err.Error())
+			continue
+		}
+		path := filepath.Join(dir, "j.wal")
+		j, err := journal.Open(path, journal.Options{GroupInterval: time.Hour})
+		if err != nil {
+			os.RemoveAll(dir)
+			fail(&rep, run, "setup", err.Error())
+			continue
+		}
+		failAfter := 1 + rng.Intn(4)
+		syncs := 0
+		j.SetSyncFunc(func(f *os.File) error {
+			syncs++
+			if syncs > failAfter {
+				return errors.New("injected ENOSPC")
 			}
-
-			task := types.Task{
-				ID:            fmt.Sprintf("disk-task-%d", trial),
-				Deadline:      now.Add(5 * time.Second),
-				ExpectedSteps: 3,
+			return f.Sync()
+		})
+		clk := clock.NewVirtual(Epoch)
+		rt, err := provider.NewSimulated(provider.Config{
+			Name: "rt", Mode: types.Realtime,
+			Prices:    []provider.PricePoint{{Fraction: 1.0, Price: 0.05}},
+			Latencies: []provider.LatencyPoint{{Fraction: 1.0, Duration: 10 * time.Millisecond}},
+			Seed:      rng.Int63(),
+		}, clk)
+		if err != nil {
+			j.Close()
+			os.RemoveAll(dir)
+			fail(&rep, run, "setup", err.Error())
+			continue
+		}
+		charged := make(map[string]float64)
+		var syncFailures int
+		for i := 0; i < 8; i++ {
+			key := fmt.Sprintf("k-%d", i)
+			if _, err := j.AppendSync(journal.Record{Type: journal.TypeIntent, IdempotencyKey: key, At: clk.Now().UnixNano()}); err != nil {
+				syncFailures++
+				continue // journal unavailable: never call the provider
 			}
-
-			decision := c.policy.Decide(now, task, call, c.estimates)
-
-			rec := journal.Record{
-				Type:     journal.TypeIntent,
-				ClientID: task.ID,
-				Reason:   decision.Reason,
-				At:       now.UnixNano(),
-			}
-
-			_, err := c.journal.Append(rec)
+			res, err := rt.CallAt(context.Background(), clk.Now(), types.Call{IdempotencyKey: key})
 			if err != nil {
-				failed.Add(1)
-				return
+				fail(&rep, run, "I2", "provider call failed unexpectedly: "+err.Error())
+				continue
 			}
-			passed.Add(1)
-		}(i)
+			charged[key] += res.Cost
+			_, _ = j.Append(journal.Record{Type: journal.TypeResult, IdempotencyKey: key, At: clk.Now().UnixNano(), Cost: res.Cost, Provider: "rt", Mode: "realtime"})
+		}
+		_ = j.Close()
+		report, err := recovery.New(path).Reconcile()
+		if err != nil {
+			os.RemoveAll(dir)
+			fail(&rep, run, "recovery", err.Error())
+			continue
+		}
+		os.RemoveAll(dir)
+		if syncFailures == 0 {
+			fail(&rep, run, "injection", "ENOSPC fault never fired")
+		}
+		// I1: at most one delivery per key.
+		for key := range report.Delivered {
+			if _, ok := charged[key]; !ok {
+				fail(&rep, run, "I1", "delivered key without matching provider charge: "+key)
+			}
+		}
+		// I3: journaled charge equals provider charges.
+		var total float64
+		for _, c := range charged {
+			total += c
+		}
+		if abs(report.TotalCharge-total) > 1e-9 {
+			fail(&rep, run, "I3", fmt.Sprintf("journal charge %v != provider charge %v", report.TotalCharge, total))
+		}
+		// Provider must never have been called for keys whose intent failed to sync.
+		if len(charged) > 8-syncFailures {
+			fail(&rep, run, "I2", fmt.Sprintf("provider called %d times with only %d synced intents", len(charged), 8-syncFailures))
+		}
 	}
-
-	wg.Wait()
-
-	successRate := float64(passed.Load()) / float64(iterations)
-	failureRate := float64(failed.Load()) / float64(iterations)
-
-	// Graceful handling: pass if success rate >= 95% (up to 5% failures)
-	// or if failure rate > 0% (simulating disk-full conditions where some operations fail)
-	if successRate < 0.95 && failureRate <= 0.05 {
-		return false, fmt.Errorf("disk full test failed: only %.2f%% of trials passed, failure rate %.2f%%", successRate*100, failureRate*100)
-	}
-	return true, nil
+	return rep
 }
 
-// RunAll runs all chaos tests and returns a summary.
-func (c *ChaosTestRunner) RunAll() map[string]bool {
-	results := make(map[string]bool)
-
-	brownoutOk, _ := c.ProviderBrownout(50, 0.3)
-	results["provider_brownout"] = brownoutOk
-
-	clockJumpErr := c.ClockJump(5 * time.Second)
-	results["clock_jump"] = clockJumpErr == nil
-
-	diskFullOk, _ := c.DiskFull(50)
-	results["disk_full"] = diskFullOk
-
-	return results
+func abs(f float64) float64 {
+	if f < 0 {
+		return -f
+	}
+	return f
 }

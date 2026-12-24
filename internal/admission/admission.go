@@ -274,6 +274,20 @@ func (a *Admission) Drain(max int) []Grant {
 	return grants
 }
 
+// PendingClasses returns the number of queued interactive and deferrable calls.
+func (a *Admission) PendingClasses() (interactive, deferrable int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, e := range a.queue {
+		if e.class == 0 {
+			interactive++
+		} else {
+			deferrable++
+		}
+	}
+	return interactive, deferrable
+}
+
 // Pending returns how many requests are queued.
 func (a *Admission) Pending() int {
 	a.mu.Lock()
