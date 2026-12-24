@@ -2,6 +2,59 @@
   "generated_from": "milestones/*.md",
   "milestones": [
     {
+      "id": "SL-E01",
+      "status": "done",
+      "gate": "production",
+      "deps": [
+        "SL-P6-02"
+      ],
+      "evidence": [
+        "/healthz, /metrics (Prometheus text), X-Request-Id echo, 415 non-JSON, Serve(ctx, listener) graceful shutdown",
+        "internal/gateway/hardening_test.go covers healthz, request ids, metrics, 415, error shapes, shutdown"
+      ]
+    },
+    {
+      "id": "SL-E02",
+      "status": "done",
+      "gate": "production",
+      "deps": [
+        "SL-P6-02"
+      ],
+      "evidence": [
+        "root package slackline exposes aliases + constructors (slackline.go)",
+        "example_test.go uses only the root API with deterministic output",
+        "docs/library.md, CHANGELOG.md, CONTRIBUTING.md, Makefile"
+      ]
+    },
+    {
+      "id": "SL-E03",
+      "status": "done",
+      "gate": "production",
+      "deps": [
+        "SL-P6-02"
+      ],
+      "evidence": [
+        "provider: non-finite config rejection, defensive copies, cancel-before-charge, deadline boundary",
+        "dispatcher: mutex-protected state, breaker saturation, no rescue past deadline, rejected outcomes",
+        "policy/estimate/scheduler: overflow, NaN and window isolation fixes",
+        "regression tests added for every defect; go test -race ./... green"
+      ]
+    },
+    {
+      "id": "SL-E04",
+      "status": "done",
+      "gate": "production",
+      "deps": [
+        "SL-P6-02"
+      ],
+      "evidence": [
+        "journal: seq resumes on reopen, no truncation, close idempotency tests",
+        "recovery: PendingIntents helper + tests",
+        "chaos: seeded crash-at-boundary truncation scenarios",
+        "docs/crash-semantics.md"
+      ]
+    },
+    {
       "id": "SL-P0-01",
       "status": "done",
       "gate": "G0",

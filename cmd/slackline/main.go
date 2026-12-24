@@ -11,7 +11,7 @@ import (
 	"github.com/elcoosp/slackline/internal/explain"
 )
 
-const version = "0.1.0"
+const version = "0.1.1"
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {

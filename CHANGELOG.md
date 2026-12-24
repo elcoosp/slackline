@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-24
+
+Production-readiness hardening delivered by a four-agent swarm.
+
+### Added
+
+- Gateway: `GET /healthz`, `GET /metrics` (Prometheus text counters), request-ID
+  echo (`X-Request-Id`), 415 on non-JSON bodies, graceful `Serve(ctx, listener)`.
+- Public library API at the module root (`package slackline`) with type aliases
+  and constructors; `docs/library.md`, `CONTRIBUTING.md`, `Makefile`.
+- Journal: sequence numbers resume on reopen of an existing WAL; recovery
+  exposes pending intent details; seeded crash-at-boundary chaos scenario.
+- `docs/crash-semantics.md` documenting at-least-once provider charges.
+
+### Fixed
+
+- Provider: rejects non-finite config, defensive copies, cancellation checked
+  before charging, deadline boundary.
+- Dispatcher: mutex-protected state, breaker backoff saturation, no rescue after
+  deadline, queue memory release, rejected outcomes marked.
+- Policy/estimate/scheduler: overflow and NaN guards, per-series estimator
+  windows, correct class attribution for flushed outcomes.
+- Journal: 0600 file mode, redaction on every append.
+
 ## [0.1.0] - 2026-12-24
 
 The first release ships the deterministic realtime-vs-batch scheduler, its
