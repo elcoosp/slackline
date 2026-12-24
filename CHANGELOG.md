@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
+to [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - 2026-12-24
+
+The first release ships the deterministic realtime-vs-batch scheduler, its
+gateway, durable journal, recovery, simulator, and the evidence ledgers behind
+all gates G0–G6.
+
+### Milestones
+
+- **SL-P0-01 — Gateway compile fix and Mode wire mapping**: single `HandleDispatch`, safe lowercase mode tokens, one JSON response per request, and a clean build.
+- **SL-P0-02 — Honest module, repo hygiene, real quickstart**: correct module path, tidy repository layout, and a runnable quickstart.
+- **SL-P0-03 — Real CI, valid lint config, milestone ratchet**: build, vet, gofmt, lint, race tests, and the milestone ledger validated in CI.
+- **SL-P1-01 — Virtual clock with event queue and real-clock adapter**: deterministic timers ordered by deadline then creation, plus the single wall-clock adapter.
+- **SL-P1-02 — Provider rewrite**: seeded price and latency CDF sampling, token-bucket rate limits, failures, idempotency-keyed charges, and explicit call times.
+- **SL-P1-03 — Policy with health, rejection, clamped rescue and golden timelines**: deterministic decision function with safety margin, health fallback, and golden timelines.
+- **SL-P1-04 — Dispatcher: batch queue, rescue race, circuit breaker**: bounded batch queue, size/age/rescue flush, duplicate-charge accounting, and breaker backoff.
+- **SL-P2-01 — Framed journal with CRC, group commit and clean shutdown**: length and CRC32C framing, group commit, platform sync, torn-tail handling, and redaction.
+- **SL-P2-02 — Recovery keyed by idempotency key**: one delivered result per key, pending intents, and all charges counted including rescued duplicates.
+- **SL-P3-01 — Gateway rewrite**: body caps, timeouts, idempotency cache, journal-first intents, cancellation propagation, and JSON/SSE responses.
+- **SL-P3-02 — Admission: virtual buckets, bounded priority queue, journaled decisions**: per-tenant virtual tokens, bounded priority queue, and journaled shed/defer decisions.
+- **SL-P3-03 — Quantile sketches, priors, and a real scheduler**: sliding-window quantile estimation with conservative priors and a scheduler that routes on measured estimates.
+- **SL-P4-01 — Real OpenTelemetry, bounded decision log, explain CLI**: OTel tracing, a bounded decision log, and deterministic task explanations.
+- **SL-P4-02 — Simulator, baselines, sweeps and Pareto figures**: deterministic simulator with oracle baseline, confidence intervals, Pareto sweeps, and SVG figures.
+- **SL-P4-03 — Open-loop load generator, percentiles and measured ledger**: open-loop load generation with percentile reporting and ledger rows.
+- **SL-P5-01 — Real seeded chaos**: seeded brownout, clock jumps, and ENOSPC injection checking invariants I1–I4.
+- **SL-P5-02 — Security controls**: journal redaction, header sanitization, tenant isolation, and a clean govulncheck.
+- **SL-P5-03 — Fuzzers for journal, gateway and sketch decoding**: fuzz targets and committed corpora with a nightly workflow.
+- **SL-P6-01 — Ledger and CLAIMS validator**: ledger-backed README numbers and a validator that enforces every published claim.
+- **SL-P6-02 — Trade-offs doc, demo script, v0.1.0**: generated trade-offs document, runnable demo script, and the v0.1.0 release.
+
+### Added
+
+- Stable public API at the module root (`slackline`): scheduling types, virtual and real clocks, simulated providers, estimator, dispatcher, scheduler, journal and recovery helpers, gateway server helper, and task explanation.
+- `docs/library.md` quickstart and API tour.
+- `CONTRIBUTING.md` development and review guide.
+- `Makefile` targets for build, vet, tests, race tests, lint, sweeps, benchmarks, and claims validation.
+- End-to-end runnable `Example` using only the public API.
