@@ -1,4 +1,7 @@
-package main
+// Package benchmarks contains Go benchmarks for the policy decision path and a
+// deterministic replay check. The seed is local to each benchmark; the
+// decisions compared during replay are actually used.
+package benchmarks
 
 import (
 	"math/rand"
@@ -10,71 +13,59 @@ import (
 	"github.com/elcoosp/slackline/internal/types"
 )
 
-// BenchmarkDefaultPolicy_Decide runs a benchmark for the default policy decision function.
-// It runs 1000 iterations with random tasks and calls to measure performance.
+func benchInputs(rng *rand.Rand) (types.Task, types.Call, types.Estimates) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	deadline := now.Add(time.Duration(500+rng.Intn(4000)) * time.Millisecond)
+	task := types.Task{ID: "bench-task", Deadline: deadline, ExpectedSteps: 1 + rng.Intn(5)}
+	call := types.Call{TaskID: "bench-task", Step: 1, IdempotencyKey: "bench-id", Deferrable: rng.Intn(2) == 0}
+	est := types.Estimates{
+		RealtimeQ: time.Duration(10+rng.Intn(100)) * time.Millisecond,
+		BatchQ:    time.Duration(100+rng.Intn(900)) * time.Millisecond,
+		Healthy:   rng.Intn(10) != 0,
+	}
+	return task, call, est
+}
+
 func BenchmarkDefaultPolicy_Decide(b *testing.B) {
-	rand.Seed(42) //nolint:gosec
-	now := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	c := clock.NewVirtual(now)
-	p := policy.Default()
-
-	task := types.Task{
-		ID:            "bench-task",
-		Deadline:      now.Add(2 * time.Second),
-		ExpectedSteps: 3,
-	}
-	call := types.Call{
-		TaskID:         "bench-task",
-		Step:           1,
-		Deferrable:     true,
-		IdempotencyKey: "bench-id",
-	}
-
+	rng := rand.New(rand.NewSource(42))
+	p := policy.New()
+	c := clock.NewVirtual(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	task, call, est := benchInputs(rng)
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = p.Decide(c.Now(), task, call, types.Estimates{
-			RealtimeQ: 50 * time.Millisecond,
-			BatchQ:    500 * time.Millisecond,
-			Healthy:   true,
-		})
+		_ = p.Decide(c.Now(), task, call, est)
 		c.Advance(10 * time.Millisecond)
 	}
 }
 
-// BenchmarkPolicyReplay runs a benchmark for policy replay determinism.
-// It verifies that the same decision is made for the same inputs.
 func BenchmarkPolicyReplay(b *testing.B) {
-	rand.Seed(42) //nolint:gosec
-	now := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	c := clock.NewVirtual(now)
-	p := policy.Default()
-
-	task := types.Task{
-		ID:            "bench-replay-task",
-		Deadline:      now.Add(2 * time.Second),
-		ExpectedSteps: 3,
-	}
-	call := types.Call{
-		TaskID:         "bench-replay-task",
-		Step:           1,
-		Deferrable:     true,
-		IdempotencyKey: "bench-replay-id",
-	}
-
-	// Run twice and verify determinism
+	rng := rand.New(rand.NewSource(42))
+	p1 := policy.New()
+	p2 := policy.New()
+	c := clock.NewVirtual(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	task, call, est := benchInputs(rng)
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		decision1 := p.Decide(c.Now(), task, call, types.Estimates{
-			RealtimeQ: 50 * time.Millisecond,
-			BatchQ:    500 * time.Millisecond,
-			Healthy:   true,
-		})
-		c.Advance(100 * time.Millisecond)
-		decision2 := p.Decide(c.Now(), task, call, types.Estimates{
-			RealtimeQ: 50 * time.Millisecond,
-			BatchQ:    500 * time.Millisecond,
-			Healthy:   true,
-		})
-		_ = decision1
-		_ = decision2
-		_ = i
+		d1 := p1.Decide(c.Now(), task, call, est)
+		d2 := p2.Decide(c.Now(), task, call, est)
+		if d1.Mode != d2.Mode || d1.Reason != d2.Reason || !d1.RescueAt.Equal(d2.RescueAt) {
+			b.Fatalf("replay diverged: %+v vs %+v", d1, d2)
+		}
+		c.Advance(10 * time.Millisecond)
+	}
+}
+
+func TestPolicyReplayDeterministic(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	p := policy.New()
+	c := clock.NewVirtual(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	for i := 0; i < 1000; i++ {
+		task, call, est := benchInputs(rng)
+		now := c.Now()
+		a := p.Decide(now, task, call, est)
+		b := p.Decide(now, task, call, est)
+		if a.Mode != b.Mode || a.Reason != b.Reason || !a.RescueAt.Equal(b.RescueAt) {
+			t.Fatalf("iteration %d: replay diverged", i)
+		}
 	}
 }

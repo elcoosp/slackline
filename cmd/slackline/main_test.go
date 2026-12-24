@@ -48,3 +48,20 @@ func TestSweepWritesFigures(t *testing.T) {
 		}
 	}
 }
+
+func TestBenchWritesLedgerRows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.jsonl")
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"bench", "-out", path, "-n", "1000", "-rate", "1000", "-duration", "20ms"}, &out, &errBuf); err != nil {
+		t.Fatalf("bench: %v (stderr %s)", err, errBuf.String())
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, metric := range []string{"decision_throughput", "loadgen_p99_added", "loadgen_p999_added", "loadgen_throughput", "journal_append_sync_p99", "journal_group_commit_p99"} {
+		if !bytes.Contains(b, []byte(`"metric":"`+metric+`"`)) {
+			t.Fatalf("ledger missing metric %s:\n%s", metric, b)
+		}
+	}
+}

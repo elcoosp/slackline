@@ -45,6 +45,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return explain.Task(*journalPath, fs.Arg(0), stdout)
 	case "sweep":
 		return runSweep(args[1:], stdout, stderr)
+	case "bench":
+		return runBench(args[1:], stdout, stderr)
 	case "version":
 		fmt.Fprintln(stdout, "slackline", version)
 		return nil
@@ -59,6 +61,7 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "  demo                                run the deterministic policy demo")
 	fmt.Fprintln(w, "  explain [-journal path] <task>      explain a task from the journal")
 	fmt.Fprintln(w, "  sweep [-out dir] [-seeds n]         run the simulator sweep and write Pareto figures")
+	fmt.Fprintln(w, "  bench [-out file] [-n iters]        measure throughput/latency and write bench/ledger.jsonl")
 	fmt.Fprintln(w, "  version                             print the version")
 }
 
