@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -114,5 +115,67 @@ func TestRouteFeedsLatenciesBackToEstimator(t *testing.T) {
 func TestNewValidatesConfig(t *testing.T) {
 	if _, err := New(Config{}); err == nil {
 		t.Fatal("empty config accepted")
+	}
+}
+
+type fixedPolicy struct{ dec types.Decision }
+
+func (p fixedPolicy) Decide(time.Time, types.Task, types.Call, types.Estimates) types.Decision {
+	return p.dec
+}
+
+func TestRouteCreditsFlushedOutcomesToTheirOwnClass(t *testing.T) {
+	c := clock.NewVirtual(epoch)
+	rt, bt := providers(t, c)
+	est := estimate.New(estimate.Config{MinSamples: 1})
+	d, err := dispatcher.New(dispatcher.Config{MaxBatch: 2, MaxAge: time.Hour}, c, rt, bt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := types.Decision{Mode: types.Batch, RescueAt: epoch.Add(time.Hour), Reason: "defer"}
+	s, err := New(Config{
+		Policy: fixedPolicy{dec: dec}, Clock: c, Realtime: rt, Batch: bt, Dispatcher: d, Estimator: est,
+		Class: func(call types.Call) string { return call.TaskID },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := types.Task{ID: "t", Deadline: epoch.Add(time.Minute), ExpectedSteps: 1}
+	callA := types.Call{TaskID: "class-a", Step: 1, IdempotencyKey: "ka", Deferrable: true}
+	callB := types.Call{TaskID: "class-b", Step: 1, IdempotencyKey: "kb", Deferrable: true}
+	if _, outs, err := s.Route(context.Background(), task, callA); err != nil || len(outs) != 1 || !outs[0].Queued {
+		t.Fatalf("route A: outs=%+v err=%v", outs, err)
+	}
+	_, outs, err := s.Route(context.Background(), task, callB)
+	if err != nil {
+		t.Fatalf("route B: %v", err)
+	}
+	if len(outs) != 2 {
+		t.Fatalf("flush outcomes = %d, want 2", len(outs))
+	}
+	for _, class := range []string{"class-a", "class-b"} {
+		got, ok := est.Quantile(c.Now(), "bt", class, 0.9)
+		if !ok || got == 0 {
+			t.Fatalf("estimator not warmed for %s: got=%v ok=%v", class, got, ok)
+		}
+	}
+}
+
+func TestNewDefaultsInvalidQuantile(t *testing.T) {
+	c := clock.NewVirtual(epoch)
+	rt, bt := providers(t, c)
+	est := estimate.New(estimate.Config{})
+	d, err := dispatcher.New(dispatcher.Config{}, c, rt, bt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []float64{0, -1, 1.5, math.NaN()} {
+		s, err := New(Config{Policy: policy.New(), Clock: c, Realtime: rt, Batch: bt, Dispatcher: d, Estimator: est, Quantile: q})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.cfg.Quantile != 0.9 {
+			t.Fatalf("Quantile %v defaulted to %v, want 0.9", q, s.cfg.Quantile)
+		}
 	}
 }

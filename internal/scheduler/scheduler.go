@@ -5,6 +5,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/elcoosp/slackline/internal/clock"
@@ -30,6 +31,9 @@ type Config struct {
 // Scheduler makes policy decisions from measured quantiles and dispatches them.
 type Scheduler struct {
 	cfg Config
+
+	mu        sync.Mutex
+	queuedCls map[string][]string
 }
 
 // New validates cfg.
@@ -46,7 +50,7 @@ func New(cfg Config) (*Scheduler, error) {
 	case cfg.Estimator == nil:
 		return nil, errors.New("scheduler: nil estimator")
 	}
-	if cfg.Quantile <= 0 || cfg.Quantile > 1 {
+	if !(cfg.Quantile > 0 && cfg.Quantile <= 1) {
 		cfg.Quantile = 0.9
 	}
 	if cfg.Class == nil {
@@ -55,7 +59,7 @@ func New(cfg Config) (*Scheduler, error) {
 	if cfg.Healthy == nil {
 		cfg.Healthy = func() bool { return true }
 	}
-	return &Scheduler{cfg: cfg}, nil
+	return &Scheduler{cfg: cfg, queuedCls: make(map[string][]string)}, nil
 }
 
 // ClassOf returns the size class of a call.
@@ -79,12 +83,47 @@ func (s *Scheduler) Decide(now time.Time, t types.Task, c types.Call) types.Deci
 // estimator.
 func (s *Scheduler) Route(ctx context.Context, t types.Task, c types.Call) (types.Decision, []dispatcher.Outcome, error) {
 	dec := s.Decide(s.cfg.Clock.Now(), t, c)
-	outs, err := s.cfg.Dispatcher.Submit(ctx, c, t.Deadline, dec)
 	class := s.cfg.Class(c)
+	s.rememberClass(c.IdempotencyKey, class)
+	outs, err := s.cfg.Dispatcher.Submit(ctx, c, t.Deadline, dec)
+	if len(outs) == 0 {
+		s.forgetClass(c.IdempotencyKey)
+	}
 	for _, o := range outs {
+		outcomeClass := s.classOf(o.IdempotencyKey, class)
+		if !o.Queued {
+			s.forgetClass(o.IdempotencyKey)
+		}
 		if o.Result.Latency > 0 && o.Result.ProviderID != "" {
-			s.cfg.Estimator.Observe(o.Result.FinishedAt, o.Result.ProviderID, class, o.Result.Latency)
+			s.cfg.Estimator.Observe(o.Result.FinishedAt, o.Result.ProviderID, outcomeClass, o.Result.Latency)
 		}
 	}
 	return dec, outs, err
+}
+
+func (s *Scheduler) rememberClass(key, class string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.queuedCls[key] = append(s.queuedCls[key], class)
+}
+
+func (s *Scheduler) classOf(key, fallback string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	classes := s.queuedCls[key]
+	if len(classes) == 0 {
+		return fallback
+	}
+	return classes[0]
+}
+
+func (s *Scheduler) forgetClass(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	classes := s.queuedCls[key]
+	if len(classes) <= 1 {
+		delete(s.queuedCls, key)
+		return
+	}
+	s.queuedCls[key] = classes[1:]
 }

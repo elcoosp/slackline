@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -263,5 +264,134 @@ func TestContextCancellationAndDeadline(t *testing.T) {
 	}
 	if p.TotalCost() != 0 {
 		t.Fatalf("rejected call charged %v", p.TotalCost())
+	}
+}
+
+func TestNewSimulatedRejectsNonFiniteAndNegativeConfig(t *testing.T) {
+	bad := []struct {
+		name string
+		mut  func(*Config)
+	}{
+		{"nan failure chance", func(c *Config) { c.FailureChance = math.NaN() }},
+		{"inf failure chance", func(c *Config) { c.FailureChance = math.Inf(1) }},
+		{"nan rate limit", func(c *Config) { c.RateLimit = math.NaN() }},
+		{"inf rate limit", func(c *Config) { c.RateLimit = math.Inf(1) }},
+		{"nan price fraction", func(c *Config) { c.Prices[0].Fraction = math.NaN() }},
+		{"nan latency fraction", func(c *Config) { c.Latencies[0].Fraction = math.NaN() }},
+		{"negative price", func(c *Config) { c.Prices[0].Price = -0.01 }},
+		{"nan price", func(c *Config) { c.Prices[0].Price = math.NaN() }},
+		{"negative latency", func(c *Config) { c.Latencies[0].Duration = -time.Millisecond }},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseConfig()
+			tc.mut(&cfg)
+			if _, err := NewSimulated(cfg, clock.NewVirtual(epoch)); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("got err %v, want ErrInvalidConfig", err)
+			}
+		})
+	}
+}
+
+func TestConfigSlicesAreDefensivelyCopied(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Prices = []PricePoint{{Fraction: 0.5, Price: 0.01}, {Fraction: 1.0, Price: 0.05}}
+	cfg.Latencies = nil
+	p, _ := newSim(t, cfg)
+	cfg.Prices[0].Price = 1000
+	cfg.Prices[1].Price = 1000
+	cfg.Prices[0].Fraction = 0
+	for i := 0; i < 100; i++ {
+		res, err := p.Call(context.Background(), types.Call{IdempotencyKey: "k"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Cost > 0.05+1e-12 {
+			t.Fatalf("call %d cost %v reflects mutated input config", i, res.Cost)
+		}
+	}
+}
+
+func TestDeadlineExactlyAtFinishIsRejected(t *testing.T) {
+	start := time.Now().Add(time.Hour)
+	c := clock.NewVirtual(start)
+	cfg := baseConfig()
+	cfg.Latencies = []LatencyPoint{{Fraction: 1.0, Duration: 0}}
+	p, err := NewSimulated(cfg, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), start)
+	defer cancel()
+	if _, err := p.CallAt(ctx, start, types.Call{IdempotencyKey: "k"}); !errors.Is(err, ErrContextCancelled) {
+		t.Fatalf("finish exactly at deadline: err = %v, want ErrContextCancelled", err)
+	}
+	if p.TotalCost() != 0 {
+		t.Fatalf("rejected boundary call charged %v", p.TotalCost())
+	}
+}
+
+func TestHugeRateLimitDoesNotOverflowBucket(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Latencies = nil
+	cfg.RateLimit = math.MaxFloat64
+	cfg.Burst = 1
+	p, c := newSim(t, cfg)
+	call := func() error {
+		_, err := p.Call(context.Background(), types.Call{IdempotencyKey: "k"})
+		return err
+	}
+	if err := call(); err != nil {
+		t.Fatalf("first call: %v", err)
+	}
+	if err := call(); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("second call = %v, want ErrRateLimited", err)
+	}
+	c.Advance(200 * 365 * 24 * time.Hour)
+	if err := call(); err != nil {
+		t.Fatalf("call after huge idle: %v", err)
+	}
+	if err := call(); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("bucket exceeded burst after huge idle: %v", err)
+	}
+}
+
+func TestConcurrentCallsChargeExactlyOncePerSuccess(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Latencies = nil
+	cfg.Prices = []PricePoint{{Fraction: 1.0, Price: 0.25}}
+	p, _ := newSim(t, cfg)
+	const n = 64
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if _, err := p.Call(context.Background(), types.Call{IdempotencyKey: fmt.Sprintf("k-%d", i)}); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("call failed: %v", err)
+	}
+	ledger := p.Ledger()
+	if len(ledger) != n {
+		t.Fatalf("ledger keys = %d, want %d", len(ledger), n)
+	}
+	for k, v := range ledger {
+		if v != 0.25 {
+			t.Fatalf("ledger[%s] = %v, want 0.25", k, v)
+		}
+	}
+	if got := p.TotalCost(); math.Abs(got-0.25*n) > 1e-9 {
+		t.Fatalf("total cost = %v, want %v", got, 0.25*n)
+	}
+	calls, failures := p.Stats()
+	if calls != n || failures != 0 {
+		t.Fatalf("stats = %d/%d, want %d/0", calls, failures, n)
 	}
 }

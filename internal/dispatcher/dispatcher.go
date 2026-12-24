@@ -7,7 +7,9 @@ package dispatcher
 import (
 	"context"
 	"errors"
+	"math"
 	"math/rand"
+	"sync"
 	"time"
 
 	"github.com/elcoosp/slackline/internal/clock"
@@ -85,9 +87,13 @@ type Dispatcher struct {
 	clk      clock.Clock
 	realtime provider.Provider
 	batch    provider.Provider
+
+	mu       sync.Mutex
+	emitMu   sync.Mutex
 	rng      *rand.Rand
 	queue    []*pending
 	breakers map[string]*breaker
+	events   []Event
 }
 
 // New validates cfg and providers and returns a Dispatcher.
@@ -110,6 +116,9 @@ func New(cfg Config, clk clock.Clock, realtime, batch provider.Provider) (*Dispa
 	if cfg.BreakerMax <= 0 {
 		cfg.BreakerMax = 30 * time.Second
 	}
+	if cfg.BreakerBase > cfg.BreakerMax {
+		cfg.BreakerBase = cfg.BreakerMax
+	}
 	seed := cfg.Seed
 	if seed == 0 {
 		seed = 1
@@ -125,25 +134,38 @@ func New(cfg Config, clk clock.Clock, realtime, batch provider.Provider) (*Dispa
 }
 
 // QueueLen returns the number of queued batch entries.
-func (d *Dispatcher) QueueLen() int { return len(d.queue) }
+func (d *Dispatcher) QueueLen() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.queue)
+}
 
 // Submit handles one policy decision for a call. It returns the outcomes it
 // produced: just the call's own outcome, or every outcome dispatched when the
 // submission filled the batch. A queued call returns a single Queued outcome.
 func (d *Dispatcher) Submit(ctx context.Context, call types.Call, deadline time.Time, dec types.Decision) ([]Outcome, error) {
+	d.mu.Lock()
+	outs, err := d.submitLocked(ctx, call, deadline, dec)
+	events := d.drainEventsLocked()
+	d.mu.Unlock()
+	d.emitAll(events)
+	return outs, err
+}
+
+func (d *Dispatcher) submitLocked(ctx context.Context, call types.Call, deadline time.Time, dec types.Decision) ([]Outcome, error) {
 	switch dec.Mode {
 	case types.Reject:
-		d.emit(Event{Kind: "reject", At: d.clk.Now(), IdempotencyKey: call.IdempotencyKey, Mode: dec.Mode, Reason: dec.Reason})
+		d.emitLocked(Event{Kind: "reject", At: d.clk.Now(), IdempotencyKey: call.IdempotencyKey, Mode: dec.Mode, Reason: dec.Reason})
 		return []Outcome{{IdempotencyKey: call.IdempotencyKey, Rejected: true}}, ErrRejected
 	case types.Realtime:
 		at := d.clk.Now()
 		res, err := d.callRealtime(ctx, call, at, deadline)
 		if err != nil {
-			d.emit(Event{Kind: "realtime_failed", At: at, IdempotencyKey: call.IdempotencyKey, Mode: dec.Mode, Reason: err.Error()})
-			return []Outcome{{IdempotencyKey: call.IdempotencyKey}}, err
+			d.emitLocked(Event{Kind: "realtime_failed", At: at, IdempotencyKey: call.IdempotencyKey, Mode: dec.Mode, Reason: err.Error()})
+			return []Outcome{{IdempotencyKey: call.IdempotencyKey, Rejected: true}}, err
 		}
 		d.advanceTo(res.FinishedAt)
-		d.emit(Event{Kind: "realtime", At: at, IdempotencyKey: call.IdempotencyKey, Mode: dec.Mode, ProviderID: res.ProviderID, Cost: res.Cost})
+		d.emitLocked(Event{Kind: "realtime", At: at, IdempotencyKey: call.IdempotencyKey, Mode: dec.Mode, ProviderID: res.ProviderID, Cost: res.Cost})
 		return []Outcome{{
 			IdempotencyKey: call.IdempotencyKey,
 			Delivered:      types.Realtime,
@@ -159,9 +181,9 @@ func (d *Dispatcher) Submit(ctx context.Context, call types.Call, deadline time.
 			rescueAt:   dec.RescueAt,
 			enqueuedAt: now,
 		})
-		d.emit(Event{Kind: "enqueue", At: now, IdempotencyKey: call.IdempotencyKey, Mode: dec.Mode, Reason: dec.Reason})
+		d.emitLocked(Event{Kind: "enqueue", At: now, IdempotencyKey: call.IdempotencyKey, Mode: dec.Mode, Reason: dec.Reason})
 		if len(d.queue) >= d.cfg.MaxBatch {
-			return d.Flush(ctx), nil
+			return d.flushLocked(ctx), nil
 		}
 		return []Outcome{{IdempotencyKey: call.IdempotencyKey, Queued: true}}, nil
 	default:
@@ -172,6 +194,15 @@ func (d *Dispatcher) Submit(ctx context.Context, call types.Call, deadline time.
 // Flush dispatches every queued entry that is ready (batch full, aged out, or
 // at its rescue deadline) in FIFO order.
 func (d *Dispatcher) Flush(ctx context.Context) []Outcome {
+	d.mu.Lock()
+	outcomes := d.flushLocked(ctx)
+	events := d.drainEventsLocked()
+	d.mu.Unlock()
+	d.emitAll(events)
+	return outcomes
+}
+
+func (d *Dispatcher) flushLocked(ctx context.Context) []Outcome {
 	var outcomes []Outcome
 	full := len(d.queue) >= d.cfg.MaxBatch
 	for i := 0; i < len(d.queue); {
@@ -190,9 +221,19 @@ func (d *Dispatcher) Flush(ctx context.Context) []Outcome {
 
 // FlushAll drains the queue regardless of readiness.
 func (d *Dispatcher) FlushAll(ctx context.Context) []Outcome {
+	d.mu.Lock()
+	outcomes := d.flushAllLocked(ctx)
+	events := d.drainEventsLocked()
+	d.mu.Unlock()
+	d.emitAll(events)
+	return outcomes
+}
+
+func (d *Dispatcher) flushAllLocked(ctx context.Context) []Outcome {
 	var outcomes []Outcome
 	for len(d.queue) > 0 {
 		p := d.queue[0]
+		d.queue[0] = nil
 		d.queue = d.queue[1:]
 		outcomes = append(outcomes, d.dispatchBatch(ctx, p))
 	}
@@ -202,6 +243,8 @@ func (d *Dispatcher) FlushAll(ctx context.Context) []Outcome {
 // NextReady returns the earliest time at which Flush will dispatch something
 // (an entry's age deadline or rescue time), or the zero time when empty.
 func (d *Dispatcher) NextReady() (time.Time, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if len(d.queue) == 0 {
 		return time.Time{}, false
 	}
@@ -228,7 +271,7 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context, p *pending) Outcome {
 	out := Outcome{IdempotencyKey: p.call.IdempotencyKey}
 
 	if !d.allow(d.batch.Name(), t0) {
-		d.emit(Event{Kind: "breaker_open", At: t0, IdempotencyKey: p.call.IdempotencyKey, ProviderID: d.batch.Name(), Mode: types.Batch})
+		d.emitLocked(Event{Kind: "breaker_open", At: t0, IdempotencyKey: p.call.IdempotencyKey, ProviderID: d.batch.Name(), Mode: types.Batch})
 		res, err := d.callRealtime(ctx, p.call, t0, p.deadline)
 		if err != nil {
 			out.Rejected = true
@@ -244,8 +287,8 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context, p *pending) Outcome {
 
 	bres, berr := d.batch.CallAt(ctx, t0, p.call)
 	if berr != nil {
-		d.recordFailure(d.batch.Name(), t0, p.deadline)
-		d.emit(Event{Kind: "batch_failed", At: t0, IdempotencyKey: p.call.IdempotencyKey, ProviderID: d.batch.Name(), Reason: berr.Error()})
+		d.recordFailure(d.batch.Name(), types.Batch, t0, p.deadline)
+		d.emitLocked(Event{Kind: "batch_failed", At: t0, IdempotencyKey: p.call.IdempotencyKey, ProviderID: d.batch.Name(), Reason: berr.Error()})
 		res, err := d.callRealtime(ctx, p.call, t0, p.deadline)
 		if err != nil {
 			out.Rejected = true
@@ -271,17 +314,20 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context, p *pending) Outcome {
 		if rescueTime.Before(t0) {
 			rescueTime = t0
 		}
-		if d.allow(d.realtime.Name(), rescueTime) {
+		// A rescue that would start at or after the task deadline cannot help
+		// and only adds a charge.
+		rescueBeforeDeadline := p.deadline.IsZero() || rescueTime.Before(p.deadline)
+		if rescueBeforeDeadline && d.allow(d.realtime.Name(), rescueTime) {
 			rres, rerr := d.realtime.CallAt(ctx, rescueTime, p.call)
 			if rerr != nil {
-				d.recordFailure(d.realtime.Name(), rescueTime, p.deadline)
-				d.emit(Event{Kind: "rescue_failed", At: rescueTime, IdempotencyKey: p.call.IdempotencyKey, ProviderID: d.realtime.Name(), Reason: rerr.Error()})
+				d.recordFailure(d.realtime.Name(), types.Realtime, rescueTime, p.deadline)
+				d.emitLocked(Event{Kind: "rescue_failed", At: rescueTime, IdempotencyKey: p.call.IdempotencyKey, ProviderID: d.realtime.Name(), Reason: rerr.Error()})
 			} else {
 				d.recordSuccess(d.realtime.Name())
 				out.Rescued = true
 				out.RescuedCost = rres.Cost
 				out.Cost += rres.Cost
-				d.emit(Event{Kind: "rescue", At: rescueTime, IdempotencyKey: p.call.IdempotencyKey, ProviderID: rres.ProviderID, Mode: types.Realtime, Cost: rres.Cost})
+				d.emitLocked(Event{Kind: "rescue", At: rescueTime, IdempotencyKey: p.call.IdempotencyKey, ProviderID: rres.ProviderID, Mode: types.Realtime, Cost: rres.Cost})
 				if rres.FinishedAt.Before(bres.FinishedAt) {
 					out.Delivered = types.Realtime
 					out.ProviderID = rres.ProviderID
@@ -295,7 +341,7 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context, p *pending) Outcome {
 	}
 
 	d.advanceTo(end)
-	d.emit(Event{Kind: "batch", At: t0, IdempotencyKey: p.call.IdempotencyKey, ProviderID: bres.ProviderID, Mode: types.Batch, Cost: bres.Cost})
+	d.emitLocked(Event{Kind: "batch", At: t0, IdempotencyKey: p.call.IdempotencyKey, ProviderID: bres.ProviderID, Mode: types.Batch, Cost: bres.Cost})
 	return out
 }
 
@@ -305,7 +351,7 @@ func (d *Dispatcher) callRealtime(ctx context.Context, call types.Call, at, dead
 	}
 	res, err := d.realtime.CallAt(ctx, at, call)
 	if err != nil {
-		d.recordFailure(d.realtime.Name(), at, deadline)
+		d.recordFailure(d.realtime.Name(), types.Realtime, at, deadline)
 		return provider.CallResult{}, err
 	}
 	d.recordSuccess(d.realtime.Name())
@@ -335,7 +381,7 @@ func (d *Dispatcher) recordSuccess(pid string) {
 	}
 }
 
-func (d *Dispatcher) recordFailure(pid string, now, deadline time.Time) {
+func (d *Dispatcher) recordFailure(pid string, mode types.Mode, now, deadline time.Time) {
 	b := d.breakers[pid]
 	if b == nil {
 		b = &breaker{}
@@ -347,17 +393,24 @@ func (d *Dispatcher) recordFailure(pid string, now, deadline time.Time) {
 	}
 	if b.backoff == 0 {
 		b.backoff = d.cfg.BreakerBase
-	} else {
-		b.backoff *= 2
-		if b.backoff > d.cfg.BreakerMax {
+	} else if b.backoff < d.cfg.BreakerMax {
+		if b.backoff > d.cfg.BreakerMax/2 {
 			b.backoff = d.cfg.BreakerMax
+		} else {
+			b.backoff *= 2
+			if b.backoff > d.cfg.BreakerMax {
+				b.backoff = d.cfg.BreakerMax
+			}
 		}
+	}
+	if b.backoff > d.cfg.BreakerMax {
+		b.backoff = d.cfg.BreakerMax
 	}
 	jitter := time.Duration(0)
 	if quarter := int64(b.backoff / 4); quarter > 0 {
 		jitter = time.Duration(d.rng.Int63n(quarter + 1))
 	}
-	until := now.Add(b.backoff + jitter)
+	until := now.Add(addDuration(b.backoff, jitter))
 	if !deadline.IsZero() && until.After(deadline) {
 		until = deadline
 	}
@@ -365,11 +418,36 @@ func (d *Dispatcher) recordFailure(pid string, now, deadline time.Time) {
 		until = now
 	}
 	b.openUntil = until
-	d.emit(Event{Kind: "breaker_tripped", At: now, ProviderID: pid, Reason: "consecutive failures", Mode: types.Realtime})
+	d.emitLocked(Event{Kind: "breaker_tripped", At: now, ProviderID: pid, Reason: "consecutive failures", Mode: mode})
 }
 
-func (d *Dispatcher) emit(ev Event) {
-	if d.cfg.Sink != nil {
+func addDuration(a, b time.Duration) time.Duration {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+func (d *Dispatcher) emitLocked(ev Event) {
+	d.events = append(d.events, ev)
+}
+
+func (d *Dispatcher) drainEventsLocked() []Event {
+	events := d.events
+	d.events = nil
+	return events
+}
+
+func (d *Dispatcher) emitAll(events []Event) {
+	if d.cfg.Sink == nil || len(events) == 0 {
+		return
+	}
+	d.emitMu.Lock()
+	defer d.emitMu.Unlock()
+	for _, ev := range events {
 		d.cfg.Sink(ev)
 	}
 }

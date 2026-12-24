@@ -34,10 +34,14 @@ func NewSketch(alpha float64) (*Sketch, error) {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidAlpha, alpha)
 	}
 	gamma := (1 + alpha) / (1 - alpha)
+	logGamma := math.Log(gamma)
+	if !(gamma > 1) || !(logGamma > 0) || math.IsInf(gamma, 0) {
+		return nil, fmt.Errorf("%w: %v is below the representable resolution", ErrInvalidAlpha, alpha)
+	}
 	return &Sketch{
 		alpha:    alpha,
 		gamma:    gamma,
-		logGamma: math.Log(gamma),
+		logGamma: logGamma,
 		counts:   make(map[int32]int64),
 	}, nil
 }
@@ -49,7 +53,14 @@ func (s *Sketch) keyOf(v float64) int32 {
 	if v < 1 {
 		v = 1
 	}
-	return int32(math.Ceil(math.Log(v) / s.logGamma))
+	k := math.Ceil(math.Log(v) / s.logGamma)
+	if !(k > float64(math.MinInt32)) {
+		return math.MinInt32
+	}
+	if k > float64(math.MaxInt32) {
+		return math.MaxInt32
+	}
+	return int32(k)
 }
 
 func (s *Sketch) valueOf(key int32) float64 {
@@ -102,11 +113,11 @@ func (s *Sketch) Quantile(q float64) time.Duration {
 	if s.n == 0 {
 		return 0
 	}
+	if math.IsNaN(q) || q > 1 {
+		q = 1
+	}
 	if q <= 0 {
 		q = 1.0 / float64(s.n)
-	}
-	if q > 1 {
-		q = 1
 	}
 	keys := make([]int32, 0, len(s.counts))
 	for k := range s.counts {
@@ -167,6 +178,9 @@ func DecodeSketch(data []byte) (*Sketch, error) {
 		k := int32(binary.BigEndian.Uint32(data[off : off+4])) //nolint:gosec // bucket indices are 32-bit signed values by construction
 		raw := binary.BigEndian.Uint64(data[off+4 : off+12])
 		off += 12
+		if k < 0 {
+			return nil, ErrCorruptData
+		}
 		if raw > math.MaxInt64/2 {
 			return nil, ErrCorruptData
 		}

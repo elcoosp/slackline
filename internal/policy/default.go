@@ -3,6 +3,7 @@
 package policy
 
 import (
+	"math"
 	"time"
 
 	"github.com/elcoosp/slackline/internal/types"
@@ -69,14 +70,16 @@ func (p *defaultPolicy) Decide(now time.Time, t types.Task, c types.Call, est ty
 		return types.Decision{Mode: types.Reject, Reason: "deadline exceeded"}
 	}
 
-	stepsLeft := t.ExpectedSteps - c.Step
-	if stepsLeft < 1 {
-		stepsLeft = 1
-	}
+	stepsLeft := stepsLeft(t.ExpectedSteps, c.Step)
 	budget := remaining / time.Duration(stepsLeft)
 
-	if c.Deferrable && est.BatchQ+p.margin < budget {
-		rescueAt := now.Add(budget - est.RealtimeQ - p.margin)
+	batchThreshold := addDuration(est.BatchQ, p.margin)
+	if c.Deferrable && batchThreshold < budget {
+		rescueOffset := subDuration(subDuration(budget, est.RealtimeQ), p.margin)
+		rescueAt := now
+		if rescueOffset > 0 {
+			rescueAt = now.Add(rescueOffset)
+		}
 		if rescueAt.Before(now) {
 			rescueAt = now
 		}
@@ -87,8 +90,9 @@ func (p *defaultPolicy) Decide(now time.Time, t types.Task, c types.Call, est ty
 		}
 	}
 
+	realtimeThreshold := addDuration(est.RealtimeQ, p.margin)
 	if !est.Healthy {
-		if remaining >= est.RealtimeQ+p.margin {
+		if remaining >= realtimeThreshold {
 			return types.Decision{
 				Mode:   types.Realtime,
 				Reason: "provider unhealthy: best-effort realtime, task can still finish",
@@ -107,7 +111,7 @@ func (p *defaultPolicy) Decide(now time.Time, t types.Task, c types.Call, est ty
 		}
 	}
 
-	if remaining >= est.RealtimeQ {
+	if remaining >= realtimeThreshold {
 		return types.Decision{
 			Mode:   types.Realtime,
 			Reason: "insufficient budget but task can still finish",
@@ -118,6 +122,41 @@ func (p *defaultPolicy) Decide(now time.Time, t types.Task, c types.Call, est ty
 		Mode:   types.Reject,
 		Reason: "deadline too tight",
 	}
+}
+
+// stepsLeft returns max(1, expected-step) without overflowing int.
+func stepsLeft(expected, step int) int {
+	if expected <= step {
+		return 1
+	}
+	if step < 0 && expected > math.MaxInt+step {
+		return math.MaxInt
+	}
+	d := expected - step
+	if d < 1 {
+		return 1
+	}
+	return d
+}
+
+func addDuration(a, b time.Duration) time.Duration {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+func subDuration(a, b time.Duration) time.Duration {
+	if b > 0 && a < math.MinInt64+b {
+		return math.MinInt64
+	}
+	if b < 0 && a > math.MaxInt64+b {
+		return math.MaxInt64
+	}
+	return a - b
 }
 
 // ensure the interface compliance

@@ -1,6 +1,8 @@
 package estimate
 
 import (
+	"math"
+	"math/big"
 	"sync"
 	"time"
 )
@@ -39,7 +41,20 @@ func (s *slotSeries) bucket(idx int64, alpha float64, window int) *Sketch {
 		s.slots = make([]*Sketch, window)
 		s.epoch = make([]int64, window)
 	}
-	if s.slots[pos] == nil || s.epoch[pos] != idx {
+	if s.slots[pos] == nil {
+		sk, err := NewSketch(alpha)
+		if err != nil {
+			return nil
+		}
+		s.slots[pos] = sk
+		s.epoch[pos] = idx
+	}
+	if s.epoch[pos] != idx {
+		// Never let a late observation overwrite a newer bucket that happens
+		// to share the same ring slot.
+		if idx < s.epoch[pos] {
+			return nil
+		}
 		sk, err := NewSketch(alpha)
 		if err != nil {
 			return nil
@@ -55,12 +70,11 @@ type Estimator struct {
 	cfg    Config
 	mu     sync.Mutex
 	series map[Key]*slotSeries
-	nowIdx int64
 }
 
 // New creates an Estimator with defaults applied.
 func New(cfg Config) *Estimator {
-	if cfg.Alpha <= 0 || cfg.Alpha >= 1 {
+	if cfg.Alpha <= 0 || cfg.Alpha >= 1 || math.IsNaN(cfg.Alpha) {
 		cfg.Alpha = 0.01
 	}
 	if cfg.Window <= 0 {
@@ -75,11 +89,51 @@ func New(cfg Config) *Estimator {
 	if cfg.DefaultPrior <= 0 {
 		cfg.DefaultPrior = 2 * time.Second
 	}
+	if len(cfg.Priors) > 0 {
+		priors := make(map[Key]time.Duration, len(cfg.Priors))
+		for k, v := range cfg.Priors {
+			priors[k] = v
+		}
+		cfg.Priors = priors
+	}
 	return &Estimator{cfg: cfg, series: make(map[Key]*slotSeries)}
 }
 
 func (e *Estimator) epochOf(at time.Time) int64 {
-	return at.UnixNano() / int64(e.cfg.BucketDuration)
+	const nsPerSec = int64(time.Second)
+	bd := int64(e.cfg.BucketDuration)
+	sec := at.Unix()
+	nsec := int64(at.Nanosecond())
+	if sec > math.MinInt64/nsPerSec && sec < math.MaxInt64/nsPerSec {
+		return floorDiv(sec*nsPerSec+nsec, bd)
+	}
+	// Extreme timestamps can overflow UnixNano; fall back to big integers.
+	var total big.Int
+	total.SetInt64(sec)
+	total.Mul(&total, big.NewInt(nsPerSec))
+	total.Add(&total, big.NewInt(nsec))
+	den := big.NewInt(bd)
+	var q, r big.Int
+	q.QuoRem(&total, den, &r)
+	// QuoRem truncates toward zero; adjust to floor for negative timestamps.
+	if total.Sign() < 0 && r.Sign() != 0 {
+		q.Sub(&q, big.NewInt(1))
+	}
+	if q.IsInt64() {
+		return q.Int64()
+	}
+	if q.Sign() < 0 {
+		return math.MinInt64
+	}
+	return math.MaxInt64
+}
+
+func floorDiv(a, b int64) int64 {
+	q := a / b
+	if r := a % b; r != 0 && (r < 0) != (b < 0) {
+		q--
+	}
+	return q
 }
 
 // Observe records one latency sample for a series.
@@ -93,9 +147,6 @@ func (e *Estimator) Observe(at time.Time, provider, class string, d time.Duratio
 		e.series[k] = s
 	}
 	idx := e.epochOf(at)
-	if idx > e.nowIdx {
-		e.nowIdx = idx
-	}
 	b := s.bucket(idx, e.cfg.Alpha, e.cfg.Window)
 	if b != nil {
 		b.Observe(d)
@@ -107,9 +158,7 @@ func (e *Estimator) Observe(at time.Time, provider, class string, d time.Duratio
 func (e *Estimator) Quantile(at time.Time, provider, class string, q float64) (time.Duration, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if idx := e.epochOf(at); idx > e.nowIdx {
-		e.nowIdx = idx
-	}
+	idx := e.epochOf(at)
 	s := e.series[Key{Provider: provider, Class: class}]
 	if s == nil {
 		return 0, false
@@ -118,9 +167,13 @@ func (e *Estimator) Quantile(at time.Time, provider, class string, q float64) (t
 	if err != nil {
 		return 0, false
 	}
-	minEpoch := e.nowIdx - int64(e.cfg.Window) + 1
+	window := int64(e.cfg.Window)
+	var minEpoch int64 = math.MinInt64
+	if idx > math.MinInt64+window-1 {
+		minEpoch = idx - window + 1
+	}
 	for i, sk := range s.slots {
-		if sk == nil || s.epoch[i] < minEpoch {
+		if sk == nil || s.epoch[i] < minEpoch || s.epoch[i] > idx {
 			continue
 		}
 		merged.Merge(sk)
