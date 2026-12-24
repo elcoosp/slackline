@@ -88,12 +88,18 @@
     },
     {
       "id": "SL-P1-04",
-      "status": "planned",
+      "status": "done",
       "gate": "G1",
       "deps": [
         "SL-P1-03"
       ],
-      "evidence": null
+      "evidence": [
+        "internal/dispatcher: batch queue flushes on size (MaxBatch), age (MaxAge), or rescue deadline; NextReady exposes the next flush time",
+        "rescue = duplicate realtime CallAt at rescue time; earliest completion delivered; both charges kept (golden timeline tests)",
+        "per-provider circuit breaker: threshold, exponential backoff with seeded jitter, clamped to the call deadline",
+        "provider gains CallAt(ctx, at, call) for deterministic timeline planning",
+        "TestInvariantI3CostEqualsLedger: 25 seeds x 120 random decisions, outcome costs == provider ledger sums (incl. duplicates)"
+      ]
     },
     {
       "id": "SL-P2-01",

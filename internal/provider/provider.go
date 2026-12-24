@@ -60,7 +60,13 @@ type CallResult struct {
 type Provider interface {
 	Name() string
 	Mode() types.Mode
+	// Call performs the call starting at the clock's current time and advances
+	// the clock by the sampled latency.
 	Call(ctx context.Context, call types.Call) (CallResult, error)
+	// CallAt performs the call starting at an explicit time without moving the
+	// clock. Callers that plan a timeline (dispatcher, simulator) use it to
+	// launch concurrent work deterministically.
+	CallAt(ctx context.Context, at time.Time, call types.Call) (CallResult, error)
 	Close() error
 }
 
@@ -185,11 +191,21 @@ func (s *Simulated) Close() error { return nil }
 // failure/price/latency, advances the virtual clock by the latency, and charges
 // the sampled cost into the ledger under the call's idempotency key.
 func (s *Simulated) Call(ctx context.Context, call types.Call) (CallResult, error) {
+	res, err := s.CallAt(ctx, s.clk.Now(), call)
+	if err != nil {
+		return CallResult{}, err
+	}
+	s.clk.Sleep(res.Latency)
+	return res, nil
+}
+
+// CallAt is Call with an explicit start time: the clock is not advanced.
+func (s *Simulated) CallAt(ctx context.Context, at time.Time, call types.Call) (CallResult, error) {
 	if err := ctx.Err(); err != nil {
 		return CallResult{}, fmt.Errorf("%w: %v", ErrContextCancelled, err)
 	}
 	s.mu.Lock()
-	now := s.clk.Now()
+	now := at
 	if !s.allowLocked(now) {
 		s.mu.Unlock()
 		return CallResult{}, ErrRateLimited
@@ -208,12 +224,6 @@ func (s *Simulated) Call(ctx context.Context, call types.Call) (CallResult, erro
 		return CallResult{}, fmt.Errorf("%w: deadline %v earlier than finish %v", ErrContextCancelled, dl, now.Add(latency))
 	}
 
-	s.clk.Sleep(latency)
-
-	if err := ctx.Err(); err != nil {
-		return CallResult{}, fmt.Errorf("%w: %v", ErrContextCancelled, err)
-	}
-
 	s.mu.Lock()
 	s.ledger[call.IdempotencyKey] += price
 	s.mu.Unlock()
@@ -224,7 +234,7 @@ func (s *Simulated) Call(ctx context.Context, call types.Call) (CallResult, erro
 		Cost:           price,
 		Latency:        latency,
 		StartedAt:      now,
-		FinishedAt:     s.clk.Now(),
+		FinishedAt:     now.Add(latency),
 	}, nil
 }
 
