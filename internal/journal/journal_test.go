@@ -324,3 +324,136 @@ func TestRedactionStripsSensitivePayloadFields(t *testing.T) {
 		t.Fatalf("api_key not redacted: %+v", recs[0].Payload)
 	}
 }
+
+func TestReopenContinuesMonotonicSequenceWithoutTruncating(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "journal.wal")
+	j, err := Open(path, Options{GroupInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := j.AppendSync(Record{Type: TypeIntent, IdempotencyKey: fmt.Sprintf("k%d", i), At: int64(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	j2, err := Open(path, Options{GroupInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != int64(len(before)) {
+		t.Fatalf("Open truncated the journal: size %d, want %d", info.Size(), len(before))
+	}
+	seq, err := j2.AppendSync(Record{Type: TypeResult, IdempotencyKey: "k3", At: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seq != 4 {
+		t.Fatalf("seq after reopen = %d, want 4", seq)
+	}
+	if err := j2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) <= len(before) || string(after[:len(before)]) != string(before) {
+		t.Fatalf("reopen rewrote existing bytes")
+	}
+	recs, truncated, err := ReadAll(path)
+	if err != nil || truncated != 0 {
+		t.Fatalf("ReadAll err=%v truncated=%d", err, truncated)
+	}
+	if len(recs) != 4 {
+		t.Fatalf("records = %d, want 4", len(recs))
+	}
+	for i, rec := range recs {
+		if rec.Seq != uint64(i+1) {
+			t.Fatalf("record %d seq = %d, want %d", i, rec.Seq, i+1)
+		}
+	}
+
+	// A third open continues from the updated last record.
+	j3, err := Open(path, Options{GroupInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq, err = j3.Append(Record{Type: TypeIntent, IdempotencyKey: "k4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seq != 5 {
+		t.Fatalf("seq on third open = %d, want 5", seq)
+	}
+	if err := j3.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCloseSyncsAndCleansUpOnce(t *testing.T) {
+	j, _ := openTest(t, Options{GroupInterval: time.Hour})
+	var mu sync.Mutex
+	syncs := 0
+	j.SetSyncFunc(func(f *os.File) error {
+		mu.Lock()
+		syncs++
+		mu.Unlock()
+		return f.Sync()
+	})
+	if _, err := j.Append(Record{Type: TypeIntent, IdempotencyKey: "k"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	mu.Lock()
+	got := syncs
+	mu.Unlock()
+	if got != 1 {
+		t.Fatalf("sync count after repeated Close = %d, want 1", got)
+	}
+	if _, err := j.Append(Record{Type: TypeIntent}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Append after Close = %v, want ErrClosed", err)
+	}
+}
+
+func TestConcurrentCloseIsSafe(t *testing.T) {
+	j, _ := openTest(t, Options{GroupInterval: time.Hour})
+	if _, err := j.Append(Record{Type: TypeIntent, IdempotencyKey: "k"}); err != nil {
+		t.Fatal(err)
+	}
+	const callers = 8
+	errs := make(chan error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- j.Close()
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Close: %v", err)
+		}
+	}
+}

@@ -242,3 +242,81 @@ func TestEmptyKeyRecordsIgnored(t *testing.T) {
 		t.Fatalf("keyless records were counted: %+v", rep)
 	}
 }
+
+func TestPendingIntentsIncludeIntentDetails(t *testing.T) {
+	recs := []journal.Record{
+		{Type: journal.TypeIntent, IdempotencyKey: "k1", TaskID: "task-a", ClientID: "c1", Tenant: "t1", Mode: "batch", Reason: "deferred", At: 5},
+		{Type: journal.TypeIntent, IdempotencyKey: "k1", TaskID: "task-a", ClientID: "c1", Tenant: "t1", Mode: "realtime", Reason: "rescue", At: 9},
+		{Type: journal.TypeResult, IdempotencyKey: "k1", ClientID: "c1", Mode: "realtime", Provider: "rt", Cost: 0.02, At: 10},
+		{Type: journal.TypeIntent, IdempotencyKey: "k2", TaskID: "task-b", ClientID: "c2", Tenant: "t2", Mode: "realtime", Reason: "retry", At: 3},
+		{Type: journal.TypeIntent, IdempotencyKey: "k2", TaskID: "task-b", ClientID: "c2", Tenant: "t2", Mode: "batch", Reason: "retry-again", At: 7},
+		{Type: journal.TypeIntent, IdempotencyKey: "k3", TaskID: "task-c", ClientID: "c3", Tenant: "t3", Mode: "reject", Reason: "shed", At: 1},
+	}
+	r := New(writeJournal(t, recs))
+	pending, err := r.PendingIntents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 2 {
+		t.Fatalf("pending = %+v, want 2 entries (k2, k3)", pending)
+	}
+	if pending[0].IdempotencyKey != "k2" || pending[1].IdempotencyKey != "k3" {
+		t.Fatalf("pending order = %+v, want k2 then k3", pending)
+	}
+	k2 := pending[0]
+	if k2.TaskID != "task-b" || k2.ClientID != "c2" || k2.Tenant != "t2" {
+		t.Fatalf("k2 routing details = %+v", k2)
+	}
+	if k2.Mode != types.Batch || k2.Reason != "retry-again" {
+		t.Fatalf("k2 latest intent = mode %v reason %q, want batch/retry-again", k2.Mode, k2.Reason)
+	}
+	if k2.Attempts != 2 || k2.FirstAt != 3 || k2.LastAt != 7 {
+		t.Fatalf("k2 attempts=%d first=%d last=%d, want 2/3/7", k2.Attempts, k2.FirstAt, k2.LastAt)
+	}
+	k3 := pending[1]
+	if k3.Attempts != 1 || k3.FirstAt != 1 || k3.LastAt != 1 || k3.Mode != types.Reject || k3.Reason != "shed" {
+		t.Fatalf("k3 = %+v", k3)
+	}
+}
+
+func TestDuplicateChargeAccounting(t *testing.T) {
+	recs := []journal.Record{
+		{Type: journal.TypeIntent, IdempotencyKey: "k1", ClientID: "c1", At: 1},
+		{Type: journal.TypeResult, IdempotencyKey: "k1", ClientID: "c1", Mode: "realtime", Provider: "rt", Cost: 0.01, At: 2},
+		{Type: journal.TypeResult, IdempotencyKey: "k1", ClientID: "c1", Mode: "realtime", Provider: "rt", Cost: 0.02, At: 3},
+		{Type: journal.TypeResult, IdempotencyKey: "k1", ClientID: "c1", Mode: "batch", Provider: "bt", Cost: 0.03, At: 4},
+		{Type: journal.TypeResult, IdempotencyKey: "k2", ClientID: "c2", Mode: "batch", Provider: "bt", Cost: 0.05, At: 5},
+		{Type: journal.TypeResult, IdempotencyKey: "k2", ClientID: "c2", Mode: "batch", Provider: "bt", Cost: 0.05, At: 6},
+		{Type: journal.TypeResult, IdempotencyKey: "k3", ClientID: "c3", Mode: "reject", Reason: "shed", Cost: 0, At: 7},
+		{Type: journal.TypeResult, IdempotencyKey: "k3", ClientID: "c3", Mode: "reject", Reason: "shed", Cost: 0, At: 8},
+	}
+	rep, err := New(writeJournal(t, recs)).Reconcile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(rep.Charges["k1"]-0.06) > 1e-9 {
+		t.Fatalf("charges[k1] = %v, want 0.06", rep.Charges["k1"])
+	}
+	if math.Abs(rep.Charges["k2"]-0.10) > 1e-9 {
+		t.Fatalf("charges[k2] = %v, want 0.10", rep.Charges["k2"])
+	}
+	if math.Abs(rep.TotalCharge-0.16) > 1e-9 {
+		t.Fatalf("total charge = %v, want 0.16", rep.TotalCharge)
+	}
+	if rep.DuplicateResults != 4 {
+		t.Fatalf("duplicate results = %d, want 4 (2 for k1, 1 for k2, 1 for k3)", rep.DuplicateResults)
+	}
+	if math.Abs(rep.ClientCharges["c1"]-0.06) > 1e-9 || math.Abs(rep.ClientCharges["c2"]-0.10) > 1e-9 || rep.ClientCharges["c3"] != 0 {
+		t.Fatalf("client charges = %v, want c1=0.06 c2=0.10 c3=0", rep.ClientCharges)
+	}
+	if len(rep.Delivered) != 3 {
+		t.Fatalf("delivered keys = %d, want 3 (k1, k2, k3)", len(rep.Delivered))
+	}
+	k1 := rep.Delivered["k1"]
+	if k1.Provider != "rt" || math.Abs(k1.Cost-0.01) > 1e-9 || k1.At != 2 {
+		t.Fatalf("delivered k1 = %+v, want first result (rt, 0.01, at 2)", k1)
+	}
+	if len(rep.Pending) != 0 {
+		t.Fatalf("pending = %v, want none", rep.Pending)
+	}
+}

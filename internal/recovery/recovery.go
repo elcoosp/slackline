@@ -22,12 +22,28 @@ type Delivered struct {
 	At             int64
 }
 
+// PendingIntent describes an idempotency key that has at least one intent but
+// no result yet, with the latest intent's routing details and attempt count.
+type PendingIntent struct {
+	IdempotencyKey string
+	TaskID         string
+	ClientID       string
+	Tenant         string
+	Mode           types.Mode
+	Reason         string
+	FirstAt        int64
+	LastAt         int64
+	Attempts       int
+}
+
 // Report is the outcome of reconciling a journal.
 type Report struct {
 	// Delivered holds the first result recorded per idempotency key.
 	Delivered map[string]Delivered
 	// Pending lists keys that have an intent but no result, sorted.
 	Pending []string
+	// PendingIntents carries intent details for each key in Pending.
+	PendingIntents map[string]PendingIntent
 	// Charges sums every recorded provider charge per key, duplicates included.
 	Charges map[string]float64
 	// TotalCharge is the sum over Charges.
@@ -83,13 +99,15 @@ func (r *Recovery) Reconcile() (*Report, error) {
 		}
 	}
 	rep := &Report{
-		Delivered:     make(map[string]Delivered),
-		Charges:       make(map[string]float64),
-		ClientCharges: make(map[string]float64),
-		Truncated:     r.truncated,
-		RecordCount:   len(r.records),
+		Delivered:      make(map[string]Delivered),
+		PendingIntents: make(map[string]PendingIntent),
+		Charges:        make(map[string]float64),
+		ClientCharges:  make(map[string]float64),
+		Truncated:      r.truncated,
+		RecordCount:    len(r.records),
 	}
 	intents := make(map[string]int)
+	details := make(map[string]PendingIntent)
 	for _, rec := range r.records {
 		key := rec.IdempotencyKey
 		if key == "" {
@@ -104,6 +122,21 @@ func (r *Recovery) Reconcile() (*Report, error) {
 			if intents[key] > 1 {
 				rep.DuplicateIntents++
 			}
+			d, seen := details[key]
+			if !seen {
+				d.IdempotencyKey = key
+				d.FirstAt = rec.At
+			} else if rec.At < d.FirstAt {
+				d.FirstAt = rec.At
+			}
+			d.LastAt = rec.At
+			d.Attempts++
+			d.TaskID = rec.TaskID
+			d.ClientID = rec.ClientID
+			d.Tenant = rec.Tenant
+			d.Mode = modeFromString(rec.Mode)
+			d.Reason = rec.Reason
+			details[key] = d
 		case journal.TypeResult:
 			rep.Charges[key] += rec.Cost
 			rep.TotalCharge += rec.Cost
@@ -124,12 +157,28 @@ func (r *Recovery) Reconcile() (*Report, error) {
 		}
 	}
 	for key := range intents {
-		if _, done := rep.Delivered[key]; !done {
-			rep.Pending = append(rep.Pending, key)
+		if _, done := rep.Delivered[key]; done {
+			continue
 		}
+		rep.Pending = append(rep.Pending, key)
+		rep.PendingIntents[key] = details[key]
 	}
 	sort.Strings(rep.Pending)
 	return rep, nil
+}
+
+// PendingIntents returns pending idempotency keys with their intent details,
+// sorted by key. Load is called automatically if needed.
+func (r *Recovery) PendingIntents() ([]PendingIntent, error) {
+	rep, err := r.Reconcile()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PendingIntent, 0, len(rep.Pending))
+	for _, key := range rep.Pending {
+		out = append(out, rep.PendingIntents[key])
+	}
+	return out, nil
 }
 
 func modeFromString(s string) types.Mode {
