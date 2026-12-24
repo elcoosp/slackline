@@ -103,12 +103,19 @@
     },
     {
       "id": "SL-P2-01",
-      "status": "planned",
+      "status": "done",
       "gate": "G2",
       "deps": [
         "SL-P1-04"
       ],
-      "evidence": null
+      "evidence": [
+        "binary framing len(4)|crc32c(4)|JSON payload; ReadAll discards torn tail and counts it",
+        "AppendSync (intent durability) + background group commit at configurable interval; SyncCount proves grouping",
+        "F_FULLFSYNC on darwin (F_FULLFSYNC=51) with fallback to os.File.Sync; documented in sync_darwin.go",
+        "Close: stop channel + WaitGroup, final sync, idempotent; Append after Close returns ErrClosed",
+        "tests: escaping, every-byte torn tail, mid-file corruption, absurd length, sync-before-provider-call order, sync failure",
+        "go test -race ./internal/journal/ green"
+      ]
     },
     {
       "id": "SL-P2-02",

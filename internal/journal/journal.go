@@ -1,9 +1,15 @@
+// Package journal implements the durable write-ahead log. Records are framed
+// as length | crc32c | JSON payload; intents are synced before provider calls,
+// and a background group commit syncs batched appends on a fixed interval.
 package journal
 
 import (
-	"bufio"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"os"
 	"sync"
 	"time"
@@ -11,79 +17,200 @@ import (
 	"github.com/elcoosp/slackline/internal/clock"
 )
 
-// JournalRecord represents a single journal entry.
-// Every shed, defer, rescue, or rejection writes a journal record with its reason.
-type JournalRecord struct {
-	RecordType string
-	ClientID   string
-	Reason     string
-	Timestamp  int64
-	Payload    map[string]interface{}
-}
+// RecordType identifies the kind of journal record.
+type RecordType string
 
-// Journal manages durable intent recording with group commit.
-// Every provider call intent is recorded before execution;
-// recovery after kill -9 reconciles by client ID.
-type Journal struct {
-	mu      sync.Mutex
-	file    *os.File
-	encoder *bufio.Writer
-	path    string
-	closed  bool
-	clock   clock.Clock
-	done    chan struct{}
-}
-
-// RecordType constants
+// Record types.
 const (
-	RecordTypeShed   = "shed"
-	RecordTypeDefer  = "defer"
-	RecordTypeRescue = "rescue"
-	RecordTypeReject = "reject"
-	RecordTypeCall   = "call"
+	TypeIntent    RecordType = "intent"
+	TypeResult    RecordType = "result"
+	TypeAdmission RecordType = "admission"
+	TypeDefer     RecordType = "defer"
+	TypeRescue    RecordType = "rescue"
+	TypeReject    RecordType = "reject"
 )
 
-// New creates a new Journal at the given path.
-func New(path string) (*Journal, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+// Record is one journal entry. The JSON encoding escapes newlines and pipes, so
+// arbitrary client IDs and reasons round-trip safely.
+type Record struct {
+	Type           RecordType     `json:"type"`
+	Seq            uint64         `json:"seq"`
+	At             int64          `json:"at_unix_nano"`
+	IdempotencyKey string         `json:"idempotency_key,omitempty"`
+	ClientID       string         `json:"client_id,omitempty"`
+	TaskID         string         `json:"task_id,omitempty"`
+	Tenant         string         `json:"tenant,omitempty"`
+	Mode           string         `json:"mode,omitempty"`
+	Provider       string         `json:"provider,omitempty"`
+	Reason         string         `json:"reason,omitempty"`
+	Cost           float64        `json:"cost,omitempty"`
+	Latency        int64          `json:"latency_ns,omitempty"`
+	Payload        map[string]any `json:"payload,omitempty"`
+}
+
+// Errors returned by the journal.
+var (
+	ErrClosed      = errors.New("journal: closed")
+	ErrCorrupt     = errors.New("journal: corrupt record")
+	ErrSyncFailed  = errors.New("journal: sync failed")
+	ErrRecordLarge = errors.New("journal: record exceeds max size")
+)
+
+// MaxRecordSize bounds a single payload so a corrupt length cannot allocate
+// unbounded memory during reads.
+const MaxRecordSize = 16 << 20
+
+// frameHeader is length(4) + crc32c(4).
+const frameHeader = 8
+
+var crcTable = crc32.MakeTable(crc32.Castagnoli)
+
+// Options configures a Journal.
+type Options struct {
+	// GroupInterval is the group-commit sync interval. Zero means 2ms.
+	GroupInterval time.Duration
+	// Clock drives the group-commit ticker. Zero means the real clock.
+	Clock clock.Clock
+}
+
+// Journal is an append-only framed WAL.
+type Journal struct {
+	mu       sync.Mutex
+	f        *os.File
+	path     string
+	seq      uint64
+	closed   bool
+	dirty    bool
+	wg       sync.WaitGroup
+	stop     chan struct{}
+	interval time.Duration
+	syncFn   func(*os.File) error
+	syncs    int
+	syncErr  error
+}
+
+// Open opens (creating if needed) the journal at path and starts the group
+// commit goroutine.
+func Open(path string, opts Options) (*Journal, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		return nil, fmt.Errorf("open journal: %w", err)
+		return nil, fmt.Errorf("journal open: %w", err)
+	}
+	if opts.GroupInterval <= 0 {
+		opts.GroupInterval = 2 * time.Millisecond
+	}
+	clk := opts.Clock
+	if clk == nil {
+		clk = clock.NewReal()
 	}
 	j := &Journal{
-		file:    f,
-		encoder: bufio.NewWriterSize(f, 256),
-		path:    path,
-		clock:   clock.NewReal(),
-		done:    make(chan struct{}),
+		f:        f,
+		path:     path,
+		stop:     make(chan struct{}),
+		interval: opts.GroupInterval,
+		syncFn:   platformSync,
 	}
-	// Start background group-commit goroutine
-	go j.groupCommitLoop()
+	j.wg.Add(1)
+	go j.groupCommitLoop(clk)
 	return j, nil
 }
 
-// Record writes a journal record atomically.
-// It is safe for concurrent use.
-func (j *Journal) Record(rec *JournalRecord) error {
+// Path returns the journal file path.
+func (j *Journal) Path() string { return j.path }
+
+// Append writes a record without syncing. It returns the assigned sequence.
+// Callers that need durability before an external side effect use AppendSync.
+func (j *Journal) Append(rec Record) (uint64, error) {
+	return j.append(rec, false)
+}
+
+// AppendSync writes a record and syncs it before returning.
+func (j *Journal) AppendSync(rec Record) (uint64, error) {
+	return j.append(rec, true)
+}
+
+func (j *Journal) append(rec Record, syncNow bool) (uint64, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.closed {
-		return errors.New("journal is closed")
+		return 0, ErrClosed
 	}
-	n, err := j.encoder.WriteString(fmt.Sprintf("%s|%s|%s|%d\n",
-		rec.RecordType, rec.ClientID, rec.Reason, rec.Timestamp))
+	j.seq++
+	rec.Seq = j.seq
+	payload, err := json.Marshal(rec)
 	if err != nil {
-		return fmt.Errorf("write journal: %w", err)
+		return 0, fmt.Errorf("journal marshal: %w", err)
 	}
-	_ = n // length of written string
-	// Flush every record for durability on crash
-	if err := j.encoder.Flush(); err != nil {
-		return fmt.Errorf("flush journal: %w", err)
+	if len(payload) > MaxRecordSize {
+		return 0, ErrRecordLarge
 	}
+	frame := make([]byte, frameHeader+len(payload))
+	binary.BigEndian.PutUint32(frame[0:4], uint32(len(payload)))
+	binary.BigEndian.PutUint32(frame[4:8], crc32.Checksum(payload, crcTable))
+	copy(frame[frameHeader:], payload)
+	if _, err := j.f.Write(frame); err != nil {
+		return 0, fmt.Errorf("journal write: %w", err)
+	}
+	j.dirty = true
+	if syncNow {
+		if err := j.syncLocked(); err != nil {
+			return rec.Seq, err
+		}
+	}
+	return rec.Seq, nil
+}
+
+func (j *Journal) syncLocked() error {
+	j.syncs++
+	if err := j.syncFn(j.f); err != nil {
+		j.syncErr = err
+		return fmt.Errorf("%w: %v", ErrSyncFailed, err)
+	}
+	j.dirty = false
 	return nil
 }
 
-// Close stops the journal and flushes any pending records.
-// After Close, no more records may be written.
+// Sync forces a group commit now.
+func (j *Journal) Sync() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.closed {
+		return ErrClosed
+	}
+	if !j.dirty {
+		return nil
+	}
+	return j.syncLocked()
+}
+
+// SyncCount returns how many syncs were issued (used by tests and metrics).
+func (j *Journal) SyncCount() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.syncs
+}
+
+func (j *Journal) groupCommitLoop(clk clock.Clock) {
+	defer j.wg.Done()
+	timer := clk.NewTimer(j.interval)
+	for {
+		select {
+		case <-timer.C():
+			j.mu.Lock()
+			if j.dirty && !j.closed {
+				_ = j.syncLocked()
+			}
+			j.mu.Unlock()
+			timer.Reset(j.interval)
+		case <-j.stop:
+			timer.Stop()
+			return
+		}
+	}
+}
+
+// Close stops the group-commit goroutine, syncs pending records and closes the
+// file. It is safe to call more than once.
 func (j *Journal) Close() error {
 	j.mu.Lock()
 	if j.closed {
@@ -91,58 +218,81 @@ func (j *Journal) Close() error {
 		return nil
 	}
 	j.closed = true
-	close(j.done)
+	close(j.stop)
 	j.mu.Unlock()
-	// Stop group-commit goroutine by closing the file
-	// Flush and close
-	if err := j.encoder.Flush(); err != nil {
-		return fmt.Errorf("final flush: %w", err)
-	}
-	return j.file.Close()
-}
 
-// Path returns the path to the journal file.
-func (j *Journal) Path() string {
+	j.wg.Wait()
+
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.path
-}
-
-// groupCommit writes a batched fsync of all pending records.
-// Called periodically by the background goroutine.
-func (j *Journal) groupCommit() error {
-	j.mu.Lock()
-	if j.closed {
-		j.mu.Unlock()
-		return nil
-	}
-	if err := j.encoder.Flush(); err != nil {
-		j.mu.Unlock()
-		return err
-	}
-	// Group fsync: fsync the entire file for maximum durability
-	if err := j.file.Sync(); err != nil {
-		j.mu.Unlock()
-		return err
-	}
-	j.mu.Unlock()
-	return nil
-}
-
-// groupCommitLoop periodically group-commits the journal.
-// This runs in a separate goroutine.
-func (j *Journal) groupCommitLoop() {
-	timer := j.clock.NewTimer(2 * time.Second)
-	for {
-		select {
-		case <-timer.C():
-			if err := j.groupCommit(); err != nil {
-				_ = err
-			}
-			timer.Reset(2 * time.Second)
-		case <-j.done:
-			timer.Stop()
-			return
+	var errs []error
+	if j.dirty {
+		if err := j.syncLocked(); err != nil {
+			errs = append(errs, err)
 		}
+	}
+	if err := j.f.Close(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// ReadAll parses every intact record from path. A torn or truncated final
+// frame is discarded and counted in truncated; corruption followed by more
+// data returns ErrCorrupt.
+func ReadAll(path string) (records []Record, truncated int, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+
+	var offset int64
+	info, statErr := f.Stat()
+	var size int64
+	if statErr == nil {
+		size = info.Size()
+	}
+	header := make([]byte, frameHeader)
+	for {
+		if _, err := io.ReadFull(f, header); err != nil {
+			if errors.Is(err, io.EOF) {
+				return records, truncated, nil
+			}
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				return records, truncated + 1, nil
+			}
+			return records, truncated, err
+		}
+		length := binary.BigEndian.Uint32(header[0:4])
+		sum := binary.BigEndian.Uint32(header[4:8])
+		if length > MaxRecordSize {
+			if offset+frameHeader >= size {
+				return records, truncated + 1, nil
+			}
+			return records, truncated, fmt.Errorf("%w: length %d at offset %d", ErrCorrupt, length, offset)
+		}
+		payload := make([]byte, length)
+		if _, err := io.ReadFull(f, payload); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return records, truncated + 1, nil
+			}
+			return records, truncated, err
+		}
+		offset += int64(frameHeader) + int64(length)
+		if crc32.Checksum(payload, crcTable) != sum {
+			if offset >= size {
+				return records, truncated + 1, nil
+			}
+			return records, truncated, fmt.Errorf("%w: crc mismatch at offset %d", ErrCorrupt, offset)
+		}
+		var rec Record
+		if err := json.Unmarshal(payload, &rec); err != nil {
+			if offset >= size {
+				return records, truncated + 1, nil
+			}
+			return records, truncated, fmt.Errorf("%w: %v", ErrCorrupt, err)
+		}
+		records = append(records, rec)
 	}
 }

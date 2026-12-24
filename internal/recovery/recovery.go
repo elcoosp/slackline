@@ -1,12 +1,7 @@
 package recovery
 
 import (
-	"bufio"
 	"errors"
-	"fmt"
-	"os"
-	"sort"
-	"strings"
 	"time"
 
 	"github.com/elcoosp/slackline/internal/journal"
@@ -19,7 +14,7 @@ import (
 type Recovery struct {
 	journal *journal.Journal
 	// records caches the parsed journal records
-	records []*journal.JournalRecord
+	records []journal.Record
 }
 
 // NewRecovery creates a new Recovery instance that reads from the given journal.
@@ -31,41 +26,11 @@ func NewRecovery(j *journal.Journal) *Recovery {
 
 // LoadAll reads all journal records from the journal file and parses them.
 func (r *Recovery) LoadAll() error {
-	f, err := os.Open(r.journal.Path())
+	records, _, err := journal.ReadAll(r.journal.Path())
 	if err != nil {
-		return fmt.Errorf("open journal for recovery: %w", err)
+		return err
 	}
-	defer f.Close()
-
-	r.records = nil
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
-		parts := strings.SplitN(line, "|", 4)
-		if len(parts) < 4 {
-			continue // skip malformed lines
-		}
-
-		rec := &journal.JournalRecord{
-			RecordType: parts[0],
-			ClientID:   parts[1],
-			Reason:     parts[2],
-			Timestamp:  0, // will be set if needed
-			Payload:    nil,
-		}
-		// Try to parse timestamp from payload if present
-		// For now, just store the record
-		r.records = append(r.records, rec)
-	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("read journal: %w", err)
-	}
-
-	// Sort records by timestamp for deterministic processing
-	sort.Slice(r.records, func(i, j int) bool {
-		return r.records[i].Timestamp < r.records[j].Timestamp
-	})
-
+	r.records = records
 	return nil
 }
 
@@ -80,7 +45,7 @@ func (r *Recovery) Reconcile() (map[string]types.Decision, error) {
 	}
 
 	// Group records by client ID
-	grouped := make(map[string][]*journal.JournalRecord)
+	grouped := make(map[string][]journal.Record)
 	for _, rec := range r.records {
 		grouped[rec.ClientID] = append(grouped[rec.ClientID], rec)
 	}
@@ -90,14 +55,15 @@ func (r *Recovery) Reconcile() (map[string]types.Decision, error) {
 	for clientID, recs := range grouped {
 		// Sort records by timestamp (already sorted) and then by record type priority
 		// Priority order: call > shed > defer > rescue > reject
-		var finalRec *journal.JournalRecord
-		for _, rec := range recs {
+		var finalRec *journal.Record
+		for i := range recs {
+			rec := &recs[i]
 			if finalRec == nil {
 				finalRec = rec
 				continue
 			}
 			// Keep the record with higher priority
-			if isHigherPriority(rec.RecordType, finalRec.RecordType) {
+			if isHigherPriority(string(rec.Type), string(finalRec.Type)) {
 				finalRec = rec
 			}
 		}
@@ -168,10 +134,10 @@ func (r *Recovery) Info() ([]JournalRecordInfo, error) {
 	info := make([]JournalRecordInfo, 0, len(r.records))
 	for _, rec := range r.records {
 		info = append(info, JournalRecordInfo{
-			RecordType: rec.RecordType,
+			RecordType: string(rec.Type),
 			ClientID:   rec.ClientID,
 			Reason:     rec.Reason,
-			Timestamp:  rec.Timestamp,
+			Timestamp:  rec.At,
 		})
 	}
 	return info, nil

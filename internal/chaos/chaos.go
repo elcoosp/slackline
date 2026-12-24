@@ -76,15 +76,14 @@ func (c *ChaosTestRunner) brownoutTrial(trial int, failureRate float64) bool {
 
 	decision := c.policy.Decide(now, task, call, c.estimates)
 
-	rec := &journal.JournalRecord{
-		RecordType: "call",
-		ClientID:   task.ID,
-		Reason:     decision.Reason,
-		Timestamp:  now.UnixNano(),
-		Payload:    nil,
+	rec := journal.Record{
+		Type:     journal.TypeIntent,
+		ClientID: task.ID,
+		Reason:   decision.Reason,
+		At:       now.UnixNano(),
 	}
 
-	if err := c.journal.Record(rec); err != nil {
+	if _, err := c.journal.Append(rec); err != nil {
 		fmt.Printf("Journal record failed: %v\n", err)
 		return false
 	}
@@ -124,15 +123,14 @@ func (c *ChaosTestRunner) ClockJump(duration time.Duration) error {
 		return errors.New("clock jump: decision missing reason")
 	}
 
-	rec := &journal.JournalRecord{
-		RecordType: "call",
-		ClientID:   task.ID,
-		Reason:     decision.Reason,
-		Timestamp:  c.clock.Now().UnixNano(),
-		Payload:    nil,
+	rec := journal.Record{
+		Type:     journal.TypeIntent,
+		ClientID: task.ID,
+		Reason:   decision.Reason,
+		At:       c.clock.Now().UnixNano(),
 	}
 
-	if err := c.journal.Record(rec); err != nil {
+	if _, err := c.journal.Append(rec); err != nil {
 		return fmt.Errorf("journal record failed after clock jump: %w", err)
 	}
 
@@ -165,15 +163,14 @@ func (c *ChaosTestRunner) DiskFull(iterations int) (bool, error) {
 
 			decision := c.policy.Decide(now, task, call, c.estimates)
 
-			rec := &journal.JournalRecord{
-				RecordType: "call",
-				ClientID:   task.ID,
-				Reason:     decision.Reason,
-				Timestamp:  now.UnixNano(),
-				Payload:    nil,
+			rec := journal.Record{
+				Type:     journal.TypeIntent,
+				ClientID: task.ID,
+				Reason:   decision.Reason,
+				At:       now.UnixNano(),
 			}
 
-			err := c.journal.Record(rec)
+			_, err := c.journal.Append(rec)
 			if err != nil {
 				failed.Add(1)
 				return
