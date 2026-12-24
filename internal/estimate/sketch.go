@@ -165,15 +165,22 @@ func DecodeSketch(data []byte) (*Sketch, error) {
 			return nil, ErrCorruptData
 		}
 		k := int32(binary.BigEndian.Uint32(data[off : off+4]))
-		c := int64(binary.BigEndian.Uint64(data[off+4 : off+12]))
-		if c < 0 {
+		raw := binary.BigEndian.Uint64(data[off+4 : off+12])
+		off += 12
+		if raw > math.MaxInt64/2 {
 			return nil, ErrCorruptData
 		}
-		off += 12
+		c := int64(raw)
+		if s.n > math.MaxInt64-c {
+			return nil, ErrCorruptData
+		}
 		if c == 0 {
 			continue
 		}
 		s.counts[k] += c
+		if s.counts[k] < 0 {
+			return nil, ErrCorruptData
+		}
 		s.n += c
 	}
 	return s, nil

@@ -1,0 +1,27 @@
+name: fuzz
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkg: ./internal/journal/
+            target: FuzzReadAll
+          - pkg: ./internal/gateway/
+            target: FuzzDecideRequest
+          - pkg: ./internal/estimate/
+            target: FuzzDecodeSketch
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: true
+      - name: Fuzz ${{ matrix.target }} for 10 minutes
+        run: go test ${{ matrix.pkg }} -run=^$ -fuzz=${{ matrix.target }} -fuzztime=10m

@@ -250,12 +250,17 @@
     },
     {
       "id": "SL-P5-03",
-      "status": "planned",
+      "status": "done",
       "gate": "G5",
       "deps": [
         "SL-P5-02"
       ],
-      "evidence": null
+      "evidence": [
+        "FuzzReadAll (journal parser), FuzzDecodeRequest (gateway decoder), FuzzDecodeSketch (sketch decoder) with committed corpora",
+        "fuzzing found and fixed an int64 overflow in sketch count decoding (negative observation count)",
+        "local fuzz runs: 5s each, no crashes after fix",
+        ".github/workflows/fuzz.yml: nightly 10 minutes per target"
+      ]
     },
     {
       "id": "SL-P6-01",
