@@ -30,5 +30,7 @@ jobs:
           version: latest
       - name: Test with race detector
         run: go test -race -count=2 ./...
+      - name: Validate ledger-backed claims
+        run: go run ./tools/claims -root .
       - name: Vulnerability scan
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
