@@ -193,3 +193,52 @@ func TestLoadCountsTornTail(t *testing.T) {
 		t.Fatalf("torn-only journal produced %+v", rep)
 	}
 }
+
+func TestSinceAndAccessors(t *testing.T) {
+	recs := []journal.Record{
+		{Type: journal.TypeIntent, IdempotencyKey: "k1", At: 1},
+		{Type: journal.TypeResult, IdempotencyKey: "k1", Mode: "realtime", Provider: "rt", Cost: 0.05, At: 10},
+		{Type: journal.TypeResult, IdempotencyKey: "k2", Mode: "reject", Provider: "x", Cost: 0, At: 20},
+	}
+	r := New(writeJournal(t, recs))
+	if err := r.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(r.Records()); got != 3 {
+		t.Fatalf("records = %d, want 3", got)
+	}
+	since := r.Since(time.Unix(0, 10))
+	if len(since) != 2 || since[0].At != 10 {
+		t.Fatalf("Since = %+v", since)
+	}
+	rep, err := r.Reconcile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Delivered["k1"].Mode != types.Realtime {
+		t.Fatalf("k1 mode = %v", rep.Delivered["k1"].Mode)
+	}
+	if rep.Delivered["k2"].Mode != types.Reject {
+		t.Fatalf("k2 mode = %v", rep.Delivered["k2"].Mode)
+	}
+}
+
+func TestLoadMissingFile(t *testing.T) {
+	if err := New(filepath.Join(t.TempDir(), "missing.wal")).Load(); err == nil {
+		t.Fatal("expected error for missing journal")
+	}
+}
+
+func TestEmptyKeyRecordsIgnored(t *testing.T) {
+	recs := []journal.Record{
+		{Type: journal.TypeIntent, At: 1},
+		{Type: journal.TypeResult, At: 2, Cost: 1},
+	}
+	rep, err := New(writeJournal(t, recs)).Reconcile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Delivered) != 0 || rep.TotalCharge != 0 {
+		t.Fatalf("keyless records were counted: %+v", rep)
+	}
+}

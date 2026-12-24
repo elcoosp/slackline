@@ -148,12 +148,18 @@
     },
     {
       "id": "SL-P3-02",
-      "status": "planned",
+      "status": "done",
       "gate": "G3",
       "deps": [
         "SL-P3-01"
       ],
-      "evidence": null
+      "evidence": [
+        "admission: per-tenant virtual-clock token buckets (Rate/Burst), bounded priority heap (MaxQueue)",
+        "ordering: interactive (class 0) strictly before deferrable (class 1), then latest-safe-start, then arrival seq; drain stops at an unservable interactive head",
+        "unknown tenants bounded by MaxTenants (cap shed); duplicate queued keys coalesced",
+        "every shed/defer/accept/expire journaled via journal.Record (TypeDefer/TypeReject/TypeAdmission)",
+        "TestInvariantI4Under5xOverload: 2500 arrivals over 5 virtual seconds at 5x capacity, zero deferrable granted while an interactive call waits"
+      ]
     },
     {
       "id": "SL-P3-03",
