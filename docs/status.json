@@ -133,12 +133,18 @@
     },
     {
       "id": "SL-P3-01",
-      "status": "planned",
+      "status": "done",
       "gate": "G3",
       "deps": [
         "SL-P2-02"
       ],
-      "evidence": null
+      "evidence": [
+        "gateway: timeouts on Server (ReadHeader/Read/Write/Idle), http.MaxBytesReader (413), single JSON body or SSE stream",
+        "Idempotency-Key header (or call.idempotency_key) required; duplicates replay cached result without a second provider call",
+        "journal intent AppendSync before provider call; failure of journal returns 503 and no provider call",
+        "r.Context propagated to provider.Call; Mode/Reason headers sanitized via Mode.String()",
+        "httptest suite: replay, reject 503, 413, 400 key cases, 405, SSE, intent-first, cancellation, provider error, timeouts, slow client"
+      ]
     },
     {
       "id": "SL-P3-02",

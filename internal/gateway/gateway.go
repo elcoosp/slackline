@@ -1,16 +1,50 @@
+// Package gateway is the HTTP entry point. It validates requests, caps bodies,
+// makes history-independent policy decisions, journals the intent before any
+// provider call, propagates cancellation into providers and answers either
+// with one JSON document or an SSE stream.
 package gateway
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/elcoosp/slackline/internal/clock"
+	"github.com/elcoosp/slackline/internal/journal"
 	"github.com/elcoosp/slackline/internal/provider"
 	"github.com/elcoosp/slackline/internal/types"
 )
 
-// DecisionExplain contains the explanation for a policy decision.
+// Default limits.
+const (
+	DefaultMaxBodyBytes      = 1 << 20
+	DefaultReadHeaderTimeout = 5 * time.Second
+	DefaultReadTimeout       = 10 * time.Second
+	DefaultWriteTimeout      = 30 * time.Second
+	DefaultIdleTimeout       = 60 * time.Second
+)
+
+// Config configures a Gateway.
+type Config struct {
+	Policy            types.Policy
+	Providers         map[types.Mode]provider.Provider
+	Journal           *journal.Journal
+	Clock             clock.Clock
+	Estimates         types.Estimates
+	EstimatesFunc     func() types.Estimates
+	MaxBodyBytes      int64
+	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	WriteTimeout      time.Duration
+	IdleTimeout       time.Duration
+}
+
+// DecisionExplain is the decision part of every response.
 type DecisionExplain struct {
 	Mode      string        `json:"mode"`
 	Reason    string        `json:"reason"`
@@ -18,106 +52,356 @@ type DecisionExplain struct {
 	Remaining time.Duration `json:"remaining,omitempty"`
 }
 
-// Gateway is the HTTP entry point for slackline workflows.
-// It accepts POST /decide requests, runs policy, and routes to the provider.
+// Gateway serves /decide and /dispatch.
 type Gateway struct {
-	policy    types.Policy
-	provider  provider.Provider
-	clock     clock.Clock
-	estimates types.Estimates
-	now       time.Time
+	cfg     Config
+	mu      sync.Mutex
+	results map[string]cachedResult
 }
 
-// New creates a new Gateway with the given policy, provider, clock, estimates and reference time.
-func New(p types.Policy, prov provider.Provider, c clock.Clock, estimates types.Estimates, now time.Time) *Gateway {
-	return &Gateway{
-		policy:    p,
-		provider:  prov,
-		clock:     c,
-		estimates: estimates,
-		now:       now,
+type cachedResult struct {
+	explain DecisionExplain
+	result  provider.CallResult
+}
+
+// New validates cfg and returns a Gateway.
+func New(cfg Config) (*Gateway, error) {
+	if cfg.Policy == nil {
+		return nil, errors.New("gateway: nil policy")
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = clock.NewReal()
+	}
+	if cfg.MaxBodyBytes <= 0 {
+		cfg.MaxBodyBytes = DefaultMaxBodyBytes
+	}
+	if cfg.ReadHeaderTimeout <= 0 {
+		cfg.ReadHeaderTimeout = DefaultReadHeaderTimeout
+	}
+	if cfg.ReadTimeout <= 0 {
+		cfg.ReadTimeout = DefaultReadTimeout
+	}
+	if cfg.WriteTimeout <= 0 {
+		cfg.WriteTimeout = DefaultWriteTimeout
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = DefaultIdleTimeout
+	}
+	return &Gateway{cfg: cfg, results: make(map[string]cachedResult)}, nil
+}
+
+// Handler returns the HTTP router.
+func (g *Gateway) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/decide", g.HandleDecide)
+	mux.HandleFunc("/dispatch", g.HandleDispatch)
+	return mux
+}
+
+// Server returns an http.Server with the configured timeouts. The caller sets Addr.
+func (g *Gateway) Server() *http.Server {
+	return &http.Server{
+		Handler:           g.Handler(),
+		ReadHeaderTimeout: g.cfg.ReadHeaderTimeout,
+		ReadTimeout:       g.cfg.ReadTimeout,
+		WriteTimeout:      g.cfg.WriteTimeout,
+		IdleTimeout:       g.cfg.IdleTimeout,
 	}
 }
 
-// HandleDecide is the HTTP handler for policy decisions.
-// It accepts a task and a call, makes a policy decision, calls the provider,
-// and returns the decision explanation.
+func (g *Gateway) estimates() types.Estimates {
+	if g.cfg.EstimatesFunc != nil {
+		return g.cfg.EstimatesFunc()
+	}
+	return g.cfg.Estimates
+}
+
+type decideRequest struct {
+	Task types.Task `json:"task"`
+	Call types.Call `json:"call"`
+}
+
+func decodeBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		switch {
+		case errors.As(err, &maxErr):
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		default:
+			writeError(w, http.StatusBadRequest, "invalid request body")
+		}
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "request body must contain a single JSON object")
+		return false
+	}
+	return true
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func sanitizeHeader(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= 0x20 && r < 0x7f && r != '"' && r != '\\' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte(' ')
+		}
+		if b.Len() >= 120 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func wantsSSE(r *http.Request) bool {
+	if r.URL.Query().Get("stream") == "1" || r.URL.Query().Get("stream") == "true" {
+		return true
+	}
+	return strings.Contains(r.Header.Get("Accept"), "text/event-stream")
+}
+
+func (g *Gateway) idempotencyKey(r *http.Request, bodyKey string) (string, error) {
+	hdr := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	switch {
+	case hdr == "" && bodyKey == "":
+		return "", errors.New("missing Idempotency-Key header or call.idempotency_key")
+	case hdr == "":
+		return bodyKey, nil
+	case bodyKey == "":
+		return hdr, nil
+	case hdr != bodyKey:
+		return "", errors.New("Idempotency-Key header and call.idempotency_key differ")
+	default:
+		return hdr, nil
+	}
+}
+
+// HandleDecide makes a policy decision and runs the provider call.
 func (g *Gateway) HandleDecide(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		w.Header().Set("Allow", http.MethodPost)
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-
-	var req struct {
-		Task types.Task `json:"task"`
-		Call types.Call `json:"call"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid request body", http.StatusBadRequest)
+	var req decideRequest
+	if !decodeBody(w, r, g.cfg.MaxBodyBytes, &req) {
 		return
 	}
-	r.Body.Close()
-
-	decision := g.policy.Decide(g.now, req.Task, req.Call, g.estimates)
-
-	explain := DecisionExplain{
-		Mode:      decision.Mode.String(),
-		Reason:    decision.Reason,
-		Remaining: req.Task.Deadline.Sub(g.now),
+	key, err := g.idempotencyKey(r, req.Call.IdempotencyKey)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
-	if !decision.RescueAt.IsZero() {
-		explain.RescueAt = decision.RescueAt.UTC().Format(time.RFC3339Nano)
-	}
+	req.Call.IdempotencyKey = key
 
-	if decision.Mode == types.Reject {
+	if cached, ok := g.lookup(key); ok {
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Slackline-Mode", decision.Mode.String())
+		w.Header().Set("Idempotency-Replayed", "true")
+		w.Header().Set("X-Slackline-Mode", cached.explain.Mode)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"decision": cached.explain,
+			"result":   cached.result,
+		})
+		return
+	}
+
+	now := g.cfg.Clock.Now()
+	dec := g.cfg.Policy.Decide(now, req.Task, req.Call, g.estimates())
+	explain := DecisionExplain{
+		Mode:      dec.Mode.String(),
+		Reason:    dec.Reason,
+		Remaining: req.Task.Deadline.Sub(now),
+	}
+	if !dec.RescueAt.IsZero() {
+		explain.RescueAt = dec.RescueAt.UTC().Format(time.RFC3339Nano)
+	}
+
+	w.Header().Set("X-Slackline-Mode", dec.Mode.String())
+	w.Header().Set("X-Slackline-Reason", sanitizeHeader(dec.Reason))
+
+	if dec.Mode == types.Reject {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_ = json.NewEncoder(w).Encode(explain)
 		return
 	}
 
-	res, err := g.provider.Call(r.Context(), req.Call)
+	prov := g.cfg.Providers[dec.Mode]
+	if prov == nil {
+		writeError(w, http.StatusBadGateway, "no provider for mode "+dec.Mode.String())
+		return
+	}
+
+	if g.cfg.Journal != nil {
+		if _, err := g.cfg.Journal.AppendSync(journal.Record{
+			Type:           journal.TypeIntent,
+			At:             now.UnixNano(),
+			IdempotencyKey: key,
+			ClientID:       req.Call.TaskID,
+			TaskID:         req.Task.ID,
+			Tenant:         req.Task.Tenant,
+			Mode:           dec.Mode.String(),
+			Provider:       prov.Name(),
+			Reason:         dec.Reason,
+		}); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "journal unavailable")
+			return
+		}
+	}
+
+	sse := wantsSSE(r)
+	var flusher http.Flusher
+	if sse {
+		flusher, _ = w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		writeSSE(w, flusher, "decision", explain)
+	}
+
+	res, err := prov.Call(r.Context(), req.Call)
 	if err != nil {
+		if g.cfg.Journal != nil {
+			_, _ = g.cfg.Journal.Append(journal.Record{
+				Type:           journal.TypeResult,
+				At:             g.cfg.Clock.Now().UnixNano(),
+				IdempotencyKey: key,
+				Provider:       prov.Name(),
+				Reason:         "error: " + err.Error(),
+				Payload:        map[string]any{"error": err.Error()},
+			})
+		}
+		if sse {
+			writeSSE(w, flusher, "error", map[string]string{"error": err.Error()})
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Slackline-Mode", decision.Mode.String())
 		w.WriteHeader(http.StatusBadGateway)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
 
+	if g.cfg.Journal != nil {
+		_, _ = g.cfg.Journal.Append(journal.Record{
+			Type:           journal.TypeResult,
+			At:             g.cfg.Clock.Now().UnixNano(),
+			IdempotencyKey: key,
+			ClientID:       req.Call.TaskID,
+			TaskID:         req.Task.ID,
+			Tenant:         req.Task.Tenant,
+			Mode:           dec.Mode.String(),
+			Provider:       res.ProviderID,
+			Reason:         dec.Reason,
+			Cost:           res.Cost,
+			Latency:        int64(res.Latency),
+		})
+	}
+	g.store(key, cachedResult{explain: explain, result: res})
+
+	if sse {
+		writeSSE(w, flusher, "result", res)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Slackline-Mode", decision.Mode.String())
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"decision": explain,
 		"result":   res,
 	})
 }
 
-// HandleDispatch is the HTTP handler for direct dispatch.
-// It bypasses policy and sends directly to the provider.
+// HandleDispatch bypasses policy and calls the provider directly.
 func (g *Gateway) HandleDispatch(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		w.Header().Set("Allow", http.MethodPost)
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-
 	var req struct {
 		Call types.Call `json:"call"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid request body", http.StatusBadRequest)
+	if !decodeBody(w, r, g.cfg.MaxBodyBytes, &req) {
 		return
 	}
-	r.Body.Close()
-
-	res, err := g.provider.Call(r.Context(), req.Call)
+	key, err := g.idempotencyKey(r, req.Call.IdempotencyKey)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
+	req.Call.IdempotencyKey = key
+	var prov provider.Provider
+	for _, m := range []types.Mode{types.Realtime, types.Batch} {
+		if p := g.cfg.Providers[m]; p != nil {
+			prov = p
+			break
+		}
+	}
+	if prov == nil {
+		writeError(w, http.StatusBadGateway, "no provider configured")
+		return
+	}
+	if g.cfg.Journal != nil {
+		if _, err := g.cfg.Journal.AppendSync(journal.Record{
+			Type:           journal.TypeIntent,
+			At:             g.cfg.Clock.Now().UnixNano(),
+			IdempotencyKey: key,
+			TaskID:         req.Call.TaskID,
+			Provider:       prov.Name(),
+			Mode:           prov.Mode().String(),
+		}); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "journal unavailable")
+			return
+		}
+	}
+	res, err := prov.Call(r.Context(), req.Call)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if g.cfg.Journal != nil {
+		_, _ = g.cfg.Journal.Append(journal.Record{
+			Type:           journal.TypeResult,
+			At:             g.cfg.Clock.Now().UnixNano(),
+			IdempotencyKey: key,
+			Provider:       res.ProviderID,
+			Cost:           res.Cost,
+			Latency:        int64(res.Latency),
+		})
+	}
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]provider.CallResult{"result": res})
+}
+
+func (g *Gateway) lookup(key string) (cachedResult, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c, ok := g.results[key]
+	return c, ok
+}
+
+func (g *Gateway) store(key string, c cachedResult) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, exists := g.results[key]; !exists {
+		g.results[key] = c
+	}
+}
+
+func writeSSE(w http.ResponseWriter, f http.Flusher, event string, payload any) {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b)
+	if f != nil {
+		f.Flush()
+	}
 }
