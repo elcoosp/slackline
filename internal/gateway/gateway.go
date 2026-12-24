@@ -16,8 +16,10 @@ import (
 
 	"github.com/elcoosp/slackline/internal/clock"
 	"github.com/elcoosp/slackline/internal/journal"
+	sotel "github.com/elcoosp/slackline/internal/otel"
 	"github.com/elcoosp/slackline/internal/provider"
 	"github.com/elcoosp/slackline/internal/types"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Default limits.
@@ -34,6 +36,7 @@ type Config struct {
 	Policy            types.Policy
 	Providers         map[types.Mode]provider.Provider
 	Journal           *journal.Journal
+	DecisionLog       *sotel.DecideLog
 	Clock             clock.Clock
 	Estimates         types.Estimates
 	EstimatesFunc     func() types.Estimates
@@ -241,6 +244,21 @@ func (g *Gateway) HandleDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	entry := sotel.DecideLogEntry{
+		TaskID:         req.Task.ID,
+		IdempotencyKey: key,
+		Mode:           dec.Mode.String(),
+		Reason:         dec.Reason,
+		Timestamp:      now.UnixNano(),
+		Remaining:      req.Task.Deadline.Sub(now),
+		Provider:       prov.Name(),
+	}
+	if g.cfg.DecisionLog != nil {
+		g.cfg.DecisionLog.Add(entry)
+	}
+	callCtx, span := sotel.StartDecisionSpan(r.Context(), entry)
+	defer span.End()
+
 	if g.cfg.Journal != nil {
 		if _, err := g.cfg.Journal.AppendSync(journal.Record{
 			Type:           journal.TypeIntent,
@@ -268,7 +286,7 @@ func (g *Gateway) HandleDecide(w http.ResponseWriter, r *http.Request) {
 		writeSSE(w, flusher, "decision", explain)
 	}
 
-	res, err := prov.Call(r.Context(), req.Call)
+	res, err := prov.Call(callCtx, req.Call)
 	if err != nil {
 		if g.cfg.Journal != nil {
 			_, _ = g.cfg.Journal.Append(journal.Record{
@@ -305,6 +323,7 @@ func (g *Gateway) HandleDecide(w http.ResponseWriter, r *http.Request) {
 			Latency:        int64(res.Latency),
 		})
 	}
+	span.SetAttributes(attribute.Float64("slackline.cost", res.Cost), attribute.String("slackline.provider", res.ProviderID))
 	g.store(key, cachedResult{explain: explain, result: res})
 
 	if sse {

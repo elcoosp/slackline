@@ -14,6 +14,7 @@ import (
 
 	"github.com/elcoosp/slackline/internal/clock"
 	"github.com/elcoosp/slackline/internal/journal"
+	sotel "github.com/elcoosp/slackline/internal/otel"
 	"github.com/elcoosp/slackline/internal/policy"
 	"github.com/elcoosp/slackline/internal/provider"
 	"github.com/elcoosp/slackline/internal/types"
@@ -337,5 +338,24 @@ func TestSlowClientHitsWriteTimeout(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Fatalf("slow client request took %v", elapsed)
+	}
+}
+
+func TestDecisionLogRecordsEachDecision(t *testing.T) {
+	log := sotel.NewDecideLog(8)
+	g, _, _ := newTestGateway(t, func(c *Config) { c.DecisionLog = log })
+	req := httptest.NewRequest(http.MethodPost, "/decide", strings.NewReader(decideBody(epoch.Add(2*time.Second), false, "log-key")))
+	rec := httptest.NewRecorder()
+	g.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	entries := log.Entries()
+	if len(entries) != 1 {
+		t.Fatalf("decision log entries = %d, want 1", len(entries))
+	}
+	e := entries[0]
+	if e.IdempotencyKey != "log-key" || e.Mode != "realtime" || e.Reason == "" || e.TaskID != "task-1" {
+		t.Fatalf("entry = %+v", e)
 	}
 }

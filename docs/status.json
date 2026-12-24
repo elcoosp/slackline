@@ -177,12 +177,18 @@
     },
     {
       "id": "SL-P4-01",
-      "status": "planned",
+      "status": "done",
       "gate": "G4",
       "deps": [
         "SL-P3-03"
       ],
-      "evidence": null
+      "evidence": [
+        "go.opentelemetry.io/otel SDK dependency (justified: real otel requirement); stdout + OTLP HTTP exporters",
+        "StartDecisionSpan sets policy.mode/reason/budget, task, idempotency, provider, cost attributes; gateway wraps each decision in a span",
+        "DecideLog bounded ring (capacity), typed context keys (no string keys)",
+        "explain package + `slackline explain \u003ctask\u003e` CLI with golden output test",
+        "go test ./internal/otel/ ./internal/explain/ ./internal/gateway/ ./cmd/slackline/ green"
+      ]
     },
     {
       "id": "SL-P4-02",
