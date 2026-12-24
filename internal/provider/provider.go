@@ -2,10 +2,10 @@ package provider
 
 import (
 	"errors"
-	"math"
-	"math/rand"
 	"github.com/elcoosp/slackline/internal/clock"
 	"github.com/elcoosp/slackline/internal/types"
+	"math"
+	"math/rand"
 	"time"
 )
 

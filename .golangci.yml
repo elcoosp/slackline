@@ -1,23 +1,28 @@
+version: "2"
+
 run:
   timeout: 5m
+  tests: true
 
 linters:
-  disable-all:
-    except:
-      - golint
-      - gofmt
-      - gosec
-      - errcheck
-      - bodycheck
-      - contextcheck
-      - nilnil
-      - exhaustruct
-      - gocritic
-      - wastedassign
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - misspell
+    - unconvert
+    - copyloopvar
+  settings:
+    gosec:
+      excludes:
+        - G404
+  exclusions:
+    presets:
+      - comments
+      - std-error-handling
 
-linters-settings:
-  gosec:
-    enabled: true
-
-issues:
-  exclude-use-default: false
+formatters:
+  enable:
+    - gofmt
+    - goimports
