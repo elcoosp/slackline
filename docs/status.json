@@ -278,12 +278,18 @@
     },
     {
       "id": "SL-P6-02",
-      "status": "planned",
+      "status": "done",
       "gate": "G6",
       "deps": [
         "SL-P6-01"
       ],
-      "evidence": null
+      "evidence": [
+        "docs/trade-offs.md generated from bench/sweep/pareto.json by `slackline tradeoffs` (headline, where batch loses, full table, Pareto frontier)",
+        "scripts/demo.sh runs demo, sweep, tradeoffs, bench, claims -render end to end",
+        "bench/demo/journal.wal + explain output reproduced by the demo; bench/ledger.jsonl regenerated",
+        "README ledger block regenerated from ledger; claims validator green",
+        "tag v0.1.0"
+      ]
     }
   ]
 }

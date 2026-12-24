@@ -67,9 +67,53 @@ func Validate(root string) error {
 	return nil
 }
 
+var notes = map[string]string{
+	"decision_throughput":      "policy decisions per second (single goroutine loop)",
+	"loadgen_service_p99":      "handler-only p99, excludes client scheduling and fsync",
+	"loadgen_p99_added":        "arrival-relative p99 (includes harness goroutine scheduling)",
+	"loadgen_p999_added":       "arrival-relative p999",
+	"loadgen_throughput":       "open-loop throughput achieved at a 20k req/s target",
+	"journal_group_commit_p99": "fsync of a grouped batch of journal records",
+	"journal_append_sync_p99":  "per-record AppendSync (F_FULLFSYNC on darwin)",
+}
+
+// Render rewrites the ledger block in the README from bench/ledger.jsonl.
+func Render(root string) error {
+	rows, err := ledger.Read(root + "/bench/ledger.jsonl")
+	if err != nil {
+		return err
+	}
+	readmePath := root + "/README.md"
+	b, err := os.ReadFile(readmePath)
+	if err != nil {
+		return err
+	}
+	text := string(b)
+	start := strings.Index(text, "<!-- ledger:start -->")
+	end := strings.Index(text, "<!-- ledger:end -->")
+	if start < 0 || end < start {
+		return errors.New("README.md has no ledger block")
+	}
+	var block strings.Builder
+	block.WriteString("<!-- ledger:start -->\n")
+	block.WriteString("| metric | value | unit | notes |\n|---|---|---|---|\n")
+	for _, r := range rows {
+		fmt.Fprintf(&block, "| `%s` | %.4g | %s | %s |\n", r.Metric, r.Value, r.Unit, notes[r.Metric])
+	}
+	block.WriteString("<!-- ledger:end -->")
+	return os.WriteFile(readmePath, []byte(text[:start]+block.String()+text[end+len("<!-- ledger:end -->"):]), 0o644)
+}
+
 func main() {
 	root := flag.String("root", ".", "repository root")
+	render := flag.Bool("render", false, "regenerate the README ledger block before validating")
 	flag.Parse()
+	if *render {
+		if err := Render(*root); err != nil {
+			fmt.Fprintln(os.Stderr, "claims render:", err)
+			os.Exit(1)
+		}
+	}
 	if err := Validate(*root); err != nil {
 		fmt.Fprintln(os.Stderr, "claims:", err)
 		os.Exit(1)

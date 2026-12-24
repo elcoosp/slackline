@@ -66,13 +66,13 @@ validates that every claim below is ledger-backed.
 <!-- ledger:start -->
 | metric | value | unit | notes |
 |---|---|---|---|
-| `decision_throughput` | 40.1M | decisions/s | policy decisions on a 10-core arm64 machine |
-| `loadgen_service_p99` | 0.001 | ms | handler-only p99, excludes client scheduling and fsync |
-| `loadgen_p99_added` | 136 | ms | arrival-relative p99 (includes harness goroutine scheduling) |
-| `loadgen_p999_added` | 146 | ms | arrival-relative p999 |
-| `loadgen_throughput` | 19.9k | req/s | open-loop target 20k req/s achieved |
-| `journal_group_commit_p99` | 13.4 | ms | fsync of a grouped batch of journal records |
-| `journal_append_sync_p99` | 16.9 | ms | per-record `AppendSync` (F_FULLFSYNC on darwin) |
+| `decision_throughput` | 2.599e+07 | decisions/s | policy decisions per second (single goroutine loop) |
+| `loadgen_p99_added` | 42.9 | ms | arrival-relative p99 (includes harness goroutine scheduling) |
+| `loadgen_p999_added` | 52.69 | ms | arrival-relative p999 |
+| `loadgen_service_p99` | 0.000917 | ms | handler-only p99, excludes client scheduling and fsync |
+| `loadgen_throughput` | 1.985e+04 | req/s | open-loop throughput achieved at a 20k req/s target |
+| `journal_append_sync_p99` | 13.58 | ms | per-record AppendSync (F_FULLFSYNC on darwin) |
+| `journal_group_commit_p99` | 23 | ms | fsync of a grouped batch of journal records |
 <!-- ledger:end -->
 
 ## Packages

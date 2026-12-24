@@ -7,12 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"time"
 
-	"github.com/elcoosp/slackline/internal/clock"
 	"github.com/elcoosp/slackline/internal/explain"
-	"github.com/elcoosp/slackline/internal/policy"
-	"github.com/elcoosp/slackline/internal/types"
 )
 
 const version = "0.1.0"
@@ -31,7 +27,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	switch args[0] {
 	case "demo":
-		return demo(stdout)
+		return runDemo(args[1:], stdout, stderr)
 	case "explain":
 		fs := flag.NewFlagSet("explain", flag.ContinueOnError)
 		fs.SetOutput(stderr)
@@ -47,6 +43,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runSweep(args[1:], stdout, stderr)
 	case "bench":
 		return runBench(args[1:], stdout, stderr)
+	case "tradeoffs":
+		return runTradeoffs(args[1:], stdout, stderr)
 	case "version":
 		fmt.Fprintln(stdout, "slackline", version)
 		return nil
@@ -62,21 +60,6 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "  explain [-journal path] <task>      explain a task from the journal")
 	fmt.Fprintln(w, "  sweep [-out dir] [-seeds n]         run the simulator sweep and write Pareto figures")
 	fmt.Fprintln(w, "  bench [-out file] [-n iters]        measure throughput/latency and write bench/ledger.jsonl")
+	fmt.Fprintln(w, "  tradeoffs [-in doc.json] [-out md]  regenerate docs/trade-offs.md from sweep JSON")
 	fmt.Fprintln(w, "  version                             print the version")
-}
-
-func demo(w io.Writer) error {
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	c := clock.NewVirtual(now)
-	p := policy.New()
-	task := types.Task{ID: "task-001", Tenant: "tenant-a", Deadline: now.Add(2 * time.Second), ExpectedSteps: 3}
-	call := types.Call{TaskID: "task-001", Step: 1, IdempotencyKey: "idem-001", Deferrable: true}
-	est := types.Estimates{RealtimeQ: 50 * time.Millisecond, BatchQ: 500 * time.Millisecond, Healthy: true}
-
-	dec := p.Decide(c.Now(), task, call, est)
-	fmt.Fprintf(w, "step=1 now=%s mode=%s rescue_at=%s reason=%q\n", c.Now().Format(time.RFC3339Nano), dec.Mode, dec.RescueAt.Format(time.RFC3339Nano), dec.Reason)
-	c.Advance(dec.RescueAt.Sub(c.Now()))
-	dec2 := p.Decide(c.Now(), task, call, est)
-	fmt.Fprintf(w, "step=1 now=%s mode=%s rescue_at=%s reason=%q\n", c.Now().Format(time.RFC3339Nano), dec2.Mode, dec2.RescueAt.Format(time.RFC3339Nano), dec2.Reason)
-	return nil
 }
