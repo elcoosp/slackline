@@ -1,0 +1,10 @@
+reconcile journal=testdata/journal.wal billing=testdata/billing_mismatch.json format=json abs_tolerance=1e-06 percent_tolerance=0.1
+status               idempotency_key                       ledger       billed        delta    percent  ledger_n  billed_n  dup
+match                idem-001                             0.050000     0.050000     0.000000    0.0000%         1         1    0
+mismatch             idem-002                             0.050000     0.070000     0.020000   40.0000%         1         1    0
+match                idem-003                             0.080000     0.080000     0.000000    0.0000%         2         2    0
+missing_in_billing   idem-004                             0.010000     0.000000    -0.010000 -100.0000%         1         0    0
+missing_in_ledger    idem-005                             0.000000     0.030000     0.030000  100.0000%         0         1    0
+match                idem-006                             0.050000     0.050000     0.000000    0.0000%         1         1    1
+match                idem-007                             0.050000     0.050020     0.000020    0.0400%         1         1    0
+summary keys=7 matched=4 mismatched=1 missing_in_billing=1 missing_in_ledger=1 duplicate_keys=2 ignored_duplicate_charges=1 journal_records=8 journal_truncated=0 journal_skipped_no_key=0 ledger_total=0.290000 billed_total=0.330020 delta_total=0.040020 match_rate=57.14% unexplained=3 exit=1
