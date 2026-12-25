@@ -51,8 +51,6 @@ func TestEstimateTokens(t *testing.T) {
 	}
 }
 
-type errParser struct{}
-
 func TestErrorNeverContainsSecrets(t *testing.T) {
 	e := &Error{Provider: "openai", Op: "chat.completions", StatusCode: 401, Cause: ErrTokenExpired, Message: "invalid key"}
 	if strings.Contains(e.Error(), "Bearer") {

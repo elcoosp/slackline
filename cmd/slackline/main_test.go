@@ -13,7 +13,7 @@ func TestVersionAndDemo(t *testing.T) {
 	if err := run([]string{"version"}, &out, &errBuf); err != nil {
 		t.Fatal(err)
 	}
-	if strings.TrimSpace(out.String()) != "slackline 0.1.1" {
+	if strings.TrimSpace(out.String()) != "slackline 0.2.0" {
 		t.Fatalf("version output = %q", out.String())
 	}
 	out.Reset()

@@ -343,6 +343,75 @@
         "README ledger block regenerated from ledger; claims validator green",
         "tag v0.1.0"
       ]
+    },
+    {
+      "id": "SL-W01",
+      "status": "done",
+      "gate": "real-integration",
+      "deps": [
+        "SL-E04"
+      ],
+      "evidence": [
+        "provider/openai, provider/anthropic, provider/gemini: timeout+ctx, retry+jitter, Retry-After, circuit breaker, usage-based cost, SSE streaming, Ping",
+        "golden tests against redacted fixtures; cost literal assertions; key never in errors",
+        "docs/REAL_PROVIDER_GUIDE.md"
+      ]
+    },
+    {
+      "id": "SL-W02",
+      "status": "done",
+      "gate": "real-integration",
+      "deps": [
+        "SL-W01"
+      ],
+      "evidence": [
+        "internal/secrets: Env, File, Vault KV v2, CloudCLI token providers; redacted Secret; value-free audit log",
+        "internal/config: strict schema, validation with field paths, hot-reload Manager",
+        "admission: per-tenant minute quota + SetTenantConfig hot reload",
+        "docs/CONFIGURATION.md"
+      ]
+    },
+    {
+      "id": "SL-W03",
+      "status": "done",
+      "gate": "real-integration",
+      "deps": [
+        "SL-W01"
+      ],
+      "evidence": [
+        "internal/metrics Prometheus registry tests; internal/otel metrics helpers",
+        "OTLP mock collector load test: 2000 spans from 32 goroutines, all received",
+        "deploy/grafana dashboard JSON, deploy/prometheus alerts, staging compose stack",
+        "docs/OBSERVABILITY.md (local-verified vs needs-cluster matrix)"
+      ]
+    },
+    {
+      "id": "SL-W04",
+      "status": "done",
+      "gate": "real-integration",
+      "deps": [
+        "SL-W01"
+      ],
+      "evidence": [
+        "gateway: CORS, hashed per-API-key rate limit (429 + Retry-After), MaxResponseBytes, /readyz deep checks",
+        "shared metrics.Registry with decision latency, api key limits, dedup, breaker gauge",
+        "SSE delta streaming for StreamingProvider",
+        "w4_test.go covers all six features"
+      ]
+    },
+    {
+      "id": "SL-W05",
+      "status": "done",
+      "gate": "real-integration",
+      "deps": [
+        "SL-W01"
+      ],
+      "evidence": [
+        "internal/reconcile: journal vs JSON/CSV billing, tolerances, duplicate detection, deterministic reports",
+        "10k-row billing export test with 0.04% drift within 0.1% tolerance",
+        "internal/costanomaly: Welford \u003e2-sigma detector; slackline reconcile CLI",
+        "docs/COST_ATTRIBUTION.md"
+      ]
     }
   ]
 }

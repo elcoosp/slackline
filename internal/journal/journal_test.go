@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/elcoosp/slackline/internal/metrics"
 )
 
 func openTest(t *testing.T, opts Options) (*Journal, string) {
@@ -455,5 +457,22 @@ func TestConcurrentCloseIsSafe(t *testing.T) {
 		if err != nil {
 			t.Fatalf("concurrent Close: %v", err)
 		}
+	}
+}
+
+func TestSyncFailureIncrementsMetric(t *testing.T) {
+	reg := metrics.NewRegistry()
+	path := filepath.Join(t.TempDir(), "j.wal")
+	j, err := Open(path, Options{GroupInterval: time.Hour, Metrics: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	j.SetSyncFunc(func(*os.File) error { return errors.New("enospc") })
+	if _, err := j.AppendSync(Record{Type: TypeIntent, IdempotencyKey: "k"}); !errors.Is(err, ErrSyncFailed) {
+		t.Fatalf("err = %v", err)
+	}
+	if got := reg.CounterVec("journal_fsync_failures_total", "").Value(""); got != 1 {
+		t.Fatalf("journal_fsync_failures_total = %v, want 1", got)
 	}
 }

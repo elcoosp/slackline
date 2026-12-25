@@ -208,10 +208,15 @@ func (p *Provider) result(call types.Call, at time.Time, in, out int) provider.C
 	if finished.Before(at) {
 		finished = at
 	}
+	cost := p.cfg.Prices.Cost(in, out)
+	if p.cfg.Metrics != nil {
+		p.cfg.Metrics.CounterVec("cost_usd_total", "Provider call cost in USD, by provider.").
+			AddLabels(map[string]string{"provider": p.cfg.Name}, cost)
+	}
 	return provider.CallResult{
 		ProviderID:     p.cfg.Name,
 		IdempotencyKey: call.IdempotencyKey,
-		Cost:           p.cfg.Prices.Cost(in, out),
+		Cost:           cost,
 		Latency:        finished.Sub(at),
 		StartedAt:      at,
 		FinishedAt:     finished,

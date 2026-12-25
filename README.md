@@ -94,6 +94,20 @@ prov, err := slackline.NewSimulatedProvider(slackline.Config{
 }, clk)
 ```
 
+## Real LLM providers
+
+Real HTTP adapters for OpenAI, Anthropic and Gemini live in `provider/openai`,
+`provider/anthropic` and `provider/gemini`. They implement retries with jitter, a
+per-provider circuit breaker, token-based cost accounting, SSE streaming and a
+`Ping` readiness probe, and use configurable runtime configuration and secret
+providers (`internal/config`, `internal/secrets`). See
+[docs/REAL_PROVIDER_GUIDE.md](docs/REAL_PROVIDER_GUIDE.md). The simulated
+provider remains the default for tests and the deterministic simulator.
+
+Observability: `docs/OBSERVABILITY.md` (spans, metrics, alerts, dashboard) and
+`deploy/` (Grafana dashboard, Prometheus rules, staging compose stack).
+Cost accounting: `docs/COST_ATTRIBUTION.md` and `slackline reconcile`.
+
 ## HTTP endpoints
 
 `slackline.NewGateway` serves:
@@ -103,7 +117,8 @@ prov, err := slackline.NewSimulatedProvider(slackline.Config{
 | `/decide` | POST | policy decision + provider call (JSON or SSE via `Accept: text/event-stream` / `?stream=1`) |
 | `/dispatch` | POST | direct provider call bypassing policy |
 | `/healthz` | GET | liveness probe, `{"status":"ok"}` |
-| `/metrics` | GET | Prometheus text counters (`decisions_total`, `provider_calls_total`, `provider_errors_total`, `cache_replays_total`) |
+| `/metrics` | GET | Prometheus text counters/histograms (decisions, provider calls/errors, latency, cache replays, rate-limit walls, cost, breaker state) |
+| `/readyz` | GET | readiness: journal writable + provider `Ping` checks (503 with failing check names) |
 
 Every response echoes `X-Request-Id`; errors are JSON `{"error":"..."}` with
 `Content-Type: application/json`. `Gateway.Serve(ctx, ln)` shuts down gracefully

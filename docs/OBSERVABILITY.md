@@ -77,9 +77,14 @@ Note on wiring: the gateway's `/metrics` currently emits the first table's four
 counters, and those are what the staging container serves today. The additional
 series (`decision_latency_seconds`, `journal_fsync_failures_total`,
 `rate_limit_remaining`, `circuit_breaker_state`, `cost_usd_total`) are defined
-and unit-tested through `otel.Metrics`, but their call sites in `internal/gateway`,
-`internal/provider` and `internal/journal` are not wired in this change (those
-packages were out of scope). Until those call sites exist, the corresponding
+and unit-tested through `otel.Metrics`. After the integration merge, the gateway
+(decisions, latency, provider calls/errors, cache replays, API-key limits,
+breaker state), the real provider adapters (`cost_usd_total`,
+`circuit_breaker_state` via `internal/httpx`) and the journal
+(`journal_fsync_failures_total` via `journal.Options.Metrics`) record these series
+on the shared registry. The provider `rate_limit_remaining` gauge and the OTLP
+metric exporter are wired at the deploy layer. Until those call sites are
+attached in your deployment, the corresponding
 dashboard panels render "no data" in staging. The JSON and alert rules are
 already aligned to these exact names.
 

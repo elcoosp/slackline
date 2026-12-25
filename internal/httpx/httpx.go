@@ -299,8 +299,10 @@ func (c *Client) Do(ctx context.Context, provider, op string, build func(context
 		}
 		now := c.Clock.Now()
 		if c.Breaker != nil && !c.Breaker.Allow(now) {
+			c.recordBreakerState(provider)
 			return &Error{Provider: provider, Op: op, Cause: ErrCircuitOpen}
 		}
+		c.recordBreakerState(provider)
 		req, err := build(ctx)
 		if err != nil {
 			return &Error{Provider: provider, Op: op, Cause: ErrInvalidRequest, Message: err.Error()}
@@ -326,13 +328,14 @@ func (c *Client) Do(ctx context.Context, provider, op string, build func(context
 			}
 			if c.Breaker != nil {
 				c.Breaker.RecordFailure(c.Clock.Now())
+				c.recordBreakerState(provider)
 			}
 			return lastErr
 		}
 		requestID := resp.Header.Get("x-request-id")
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			err := consume(resp)
-			resp.Body.Close()
+			closeBody(resp)
 			cancel()
 			if err != nil {
 				lastErr = &Error{Provider: provider, Op: op, RequestID: requestID, Cause: ErrUpstream, Message: "response decode error"}
@@ -346,11 +349,12 @@ func (c *Client) Do(ctx context.Context, provider, op string, build func(context
 			}
 			if c.Breaker != nil {
 				c.Breaker.RecordSuccess()
+				c.recordBreakerState(provider)
 			}
 			return nil
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
-		resp.Body.Close()
+		closeBody(resp)
 		cancel()
 		msg := ""
 		if parseErr != nil {
@@ -368,12 +372,14 @@ func (c *Client) Do(ctx context.Context, provider, op string, build func(context
 		if !Retryable(perr.Cause) || attempt+1 >= attempts {
 			if c.Breaker != nil {
 				c.Breaker.RecordFailure(c.Clock.Now())
+				c.recordBreakerState(provider)
 			}
 			return perr
 		}
 		if retryAfter > c.Retry.MaxDelay {
 			if c.Breaker != nil {
 				c.Breaker.RecordFailure(c.Clock.Now())
+				c.recordBreakerState(provider)
 			}
 			return perr
 		}
@@ -389,6 +395,26 @@ func (c *Client) Do(ctx context.Context, provider, op string, build func(context
 
 // sleepBackoff waits base*2^attempt plus seeded jitter, or retryAfter when set.
 // It returns false if the context is cancelled first.
+func closeBody(resp *http.Response) {
+	_ = resp.Body.Close() //nolint:gosec // best-effort close after reading the response
+}
+
+// recordBreakerState publishes the breaker state gauge (0 closed, 1 half-open, 2 open).
+func (c *Client) recordBreakerState(provider string) {
+	if c.Metrics == nil || c.Breaker == nil {
+		return
+	}
+	v := 0.0
+	switch c.Breaker.State(c.Clock.Now()) {
+	case "half-open":
+		v = 1
+	case "open":
+		v = 2
+	}
+	c.Metrics.GaugeVec("circuit_breaker_state", "Circuit breaker state by provider (0 closed, 1 half-open, 2 open).").
+		SetLabels(map[string]string{"provider": provider}, v)
+}
+
 func (c *Client) sleepBackoff(ctx context.Context, attempt int, retryAfter time.Duration) bool {
 	delay := retryAfter
 	if delay <= 0 {

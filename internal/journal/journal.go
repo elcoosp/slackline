@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/elcoosp/slackline/internal/clock"
+	"github.com/elcoosp/slackline/internal/metrics"
 )
 
 // RecordType identifies the kind of journal record.
@@ -72,6 +73,8 @@ type Options struct {
 	GroupInterval time.Duration
 	// Clock drives the group-commit ticker. Zero means the real clock.
 	Clock clock.Clock
+	// Metrics, when set, records journal_fsync_failures_total.
+	Metrics *metrics.Registry
 }
 
 // Journal is an append-only framed WAL.
@@ -90,6 +93,7 @@ type Journal struct {
 	syncFn    func(*os.File) error
 	syncs     int
 	syncErr   error
+	metrics   *metrics.Registry
 }
 
 // Open opens (creating if needed) the journal at path, continues sequence
@@ -120,6 +124,7 @@ func Open(path string, opts Options) (*Journal, error) {
 		closeDone: make(chan struct{}),
 		interval:  opts.GroupInterval,
 		syncFn:    platformSync,
+		metrics:   opts.Metrics,
 	}
 	j.wg.Add(1)
 	go j.groupCommitLoop(clk)
@@ -192,6 +197,9 @@ func (j *Journal) syncLocked() error {
 	j.syncs++
 	if err := j.syncFn(j.f); err != nil {
 		j.syncErr = err
+		if j.metrics != nil {
+			j.metrics.CounterVec("journal_fsync_failures_total", "Journal fsync failures.").Add("", 1)
+		}
 		return fmt.Errorf("%w: %w", ErrSyncFailed, err)
 	}
 	j.dirty = false

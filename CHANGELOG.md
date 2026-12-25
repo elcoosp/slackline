@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-25
+
+Real-world integration release: real provider adapters, secrets/config, observability
+verification, gateway hardening and cost accounting.
+
+### Added
+
+- **Real provider adapters** `provider/openai`, `provider/anthropic`, `provider/gemini`:
+  timeouts + context cancellation, retry with jittered backoff honoring `Retry-After`,
+  per-provider circuit breaker (closed/open/half-open), usage-based cost accounting
+  with configurable price tables, SSE streaming deltas, `Ping` health check.
+  Golden tests against recorded (redacted) response fixtures, plus
+  `docs/REAL_PROVIDER_GUIDE.md`.
+- **Secrets and configuration** `internal/secrets` (Env, File, Vault KV v2, cloud CLI
+  providers; redacted `Secret` type; value-free audit log) and `internal/config`
+  (validated JSON schema, unknown fields rejected, hot-reload manager). Admission
+  gains per-tenant minute quotas and `SetTenantConfig` for hot reload.
+- **Observability** Prometheus-text `internal/metrics` registry, OTel metric helpers,
+  in-process OTLP collector load test (2000 spans, zero loss), Grafana dashboard JSON,
+  Prometheus alert rules, staging docker-compose stack with Tempo/Mimir/Loki/Grafana,
+  and `docs/OBSERVABILITY.md`.
+- **Gateway** CORS, per-API-key token-bucket rate limiting (hashed keys, 429 +
+  Retry-After), response size cap, `GET /readyz` (journal sync + provider `Ping`),
+  shared metrics registry, SSE `delta` streaming for `StreamingProvider`.
+- **Cost accounting** `internal/reconcile` journal-vs-billing reconciliation over JSON
+  or CSV, `internal/costanomaly` >2σ detector, `slackline reconcile` CLI,
+  `docs/COST_ATTRIBUTION.md`, 10k-row <0.1% drift test.
+
 ## [0.1.1] - 2026-12-24
 
 Production-readiness hardening delivered by a four-agent swarm.
