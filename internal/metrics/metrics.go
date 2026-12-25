@@ -85,17 +85,28 @@ type CounterVec struct {
 func (c *CounterVec) Inc(label string) { c.Add(label, 1) }
 
 // Add adds v to the series for label.
-func (c *CounterVec) Add(label string, v float64) {
+func (c *CounterVec) Add(label string, v float64) { c.AddLabels(singleLabel(label), v) }
+
+// AddLabels adds v to the series selected by labels.
+func (c *CounterVec) AddLabels(labels map[string]string, v float64) {
+	key := labelKey(labels)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.values[label] += v
+	c.values[key] += v
 }
 
 // Value returns the current value for label.
-func (c *CounterVec) Value(label string) float64 {
+func (c *CounterVec) Value(label string) float64 { return c.ValueLabels(singleLabel(label)) }
+
+// ValueLabels returns the current value for labels.
+func (c *CounterVec) ValueLabels(labels map[string]string) float64 {
+	return c.valueAt(labelKey(labels))
+}
+
+func (c *CounterVec) valueAt(key string) float64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.values[label]
+	return c.values[key]
 }
 
 // GaugeVec is a settable value per label.
@@ -107,17 +118,28 @@ type GaugeVec struct {
 }
 
 // Set sets the series for label.
-func (g *GaugeVec) Set(label string, v float64) {
+func (g *GaugeVec) Set(label string, v float64) { g.SetLabels(singleLabel(label), v) }
+
+// SetLabels sets the series selected by labels.
+func (g *GaugeVec) SetLabels(labels map[string]string, v float64) {
+	key := labelKey(labels)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.values[label] = v
+	g.values[key] = v
 }
 
 // Value returns the current gauge value for label.
-func (g *GaugeVec) Value(label string) float64 {
+func (g *GaugeVec) Value(label string) float64 { return g.ValueLabels(singleLabel(label)) }
+
+// ValueLabels returns the current gauge value for labels.
+func (g *GaugeVec) ValueLabels(labels map[string]string) float64 {
+	return g.valueAt(labelKey(labels))
+}
+
+func (g *GaugeVec) valueAt(key string) float64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.values[label]
+	return g.values[key]
 }
 
 type histogram struct {
@@ -136,16 +158,20 @@ type HistogramVec struct {
 }
 
 // Observe records v (seconds) for label.
-func (h *HistogramVec) Observe(label string, v float64) {
+func (h *HistogramVec) Observe(label string, v float64) { h.ObserveLabels(singleLabel(label), v) }
+
+// ObserveLabels records v (seconds) for labels.
+func (h *HistogramVec) ObserveLabels(labels map[string]string, v float64) {
 	if math.IsNaN(v) || v < 0 {
 		return
 	}
+	key := labelKey(labels)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	s := h.series[label]
+	s := h.series[key]
 	if s == nil {
 		s = &histogram{buckets: make([]uint64, len(h.buckets))}
-		h.series[label] = s
+		h.series[key] = s
 	}
 	s.count++
 	s.sum += v
@@ -158,9 +184,16 @@ func (h *HistogramVec) Observe(label string, v float64) {
 
 // Quantile returns the estimated q-quantile for label from the bucket counts.
 func (h *HistogramVec) Quantile(label string, q float64) float64 {
+	return h.QuantileLabels(singleLabel(label), q)
+}
+
+// QuantileLabels returns the estimated q-quantile for labels from the bucket
+// counts.
+func (h *HistogramVec) QuantileLabels(labels map[string]string, q float64) float64 {
+	key := labelKey(labels)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	s := h.series[label]
+	s := h.series[key]
 	if s == nil || s.count == 0 {
 		return 0
 	}
@@ -184,9 +217,15 @@ func (h *HistogramVec) Quantile(label string, q float64) float64 {
 
 // Count returns the number of observations for label.
 func (h *HistogramVec) Count(label string) uint64 {
+	return h.CountLabels(singleLabel(label))
+}
+
+// CountLabels returns the number of observations for labels.
+func (h *HistogramVec) CountLabels(labels map[string]string) uint64 {
+	key := labelKey(labels)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if s := h.series[label]; s != nil {
+	if s := h.series[key]; s != nil {
 		return s.count
 	}
 	return 0
@@ -227,26 +266,25 @@ func (r *Registry) Render(w io.Writer) {
 	for _, c := range counters {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n", c.name, c.help, c.name)
 		for _, label := range c.sortedLabels() {
-			fmt.Fprintf(w, "%s%s %s\n", c.name, labels(label), formatFloat(c.Value(label)))
+			fmt.Fprintf(w, "%s%s %s\n", c.name, label, formatFloat(c.valueAt(label)))
 		}
 	}
 	for _, g := range gauges {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n", g.name, g.help, g.name)
 		for _, label := range g.sortedLabels() {
-			fmt.Fprintf(w, "%s%s %s\n", g.name, labels(label), formatFloat(g.Value(label)))
+			fmt.Fprintf(w, "%s%s %s\n", g.name, label, formatFloat(g.valueAt(label)))
 		}
 	}
 	for _, h := range histos {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s histogram\n", h.name, h.help, h.name)
 		h.mu.Lock()
 		labelsList := make([]string, 0, len(h.series))
-		for label := range h.series {
-			labelsList = append(labelsList, label)
+		for key := range h.series {
+			labelsList = append(labelsList, key)
 		}
 		sort.Strings(labelsList)
-		for _, label := range labelsList {
-			s := h.series[label]
-			base := labels(label)
+		for _, base := range labelsList {
+			s := h.series[base]
 			for i, bound := range h.buckets {
 				fmt.Fprintf(w, "%s_bucket%s %d\n", h.name, mergeLabel(base, "le", formatFloat(bound)), s.buckets[i])
 			}
@@ -280,11 +318,35 @@ func (g *GaugeVec) sortedLabels() []string {
 	return out
 }
 
-func labels(label string) string {
+// Single-label series are stored under the conventional "label" key so the
+// existing one-string API and the named-label API share one representation.
+func singleLabel(label string) map[string]string {
 	if label == "" {
+		return nil
+	}
+	return map[string]string{"label": label}
+}
+
+// labelKey renders a label set in a deterministic, Prometheus-compatible form.
+func labelKey(labels map[string]string) string {
+	if len(labels) == 0 {
 		return ""
 	}
-	return fmt.Sprintf(`{label=%s}`, strconv.Quote(label))
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteByte('{')
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%s=%s", k, strconv.Quote(labels[k]))
+	}
+	b.WriteByte('}')
+	return b.String()
 }
 
 func mergeLabel(existing, key, value string) string {

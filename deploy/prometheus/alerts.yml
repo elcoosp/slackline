@@ -1,0 +1,56 @@
+groups:
+  - name: slackline
+    interval: 30s
+    rules:
+      - alert: SlacklineDecisionLatencyP99High
+        expr: >-
+          histogram_quantile(0.99, sum by (le) (rate(decision_latency_seconds_bucket[5m]))) > 1
+        for: 5m
+        labels:
+          severity: critical
+          service: slackline
+        annotations:
+          summary: "slackline decision latency p99 exceeds the 1s SLO"
+          description: >-
+            Decision latency p99 has been above 1s for 5 minutes
+            (current value: {{ $value | humanizeDuration }}).
+
+      - alert: SlacklineProviderErrorRateHigh
+        expr: >-
+          sum(rate(provider_errors_total[5m]))
+          /
+          clamp_min(sum(rate(provider_calls_total[5m])), 1e-9)
+          > 0.01
+        for: 5m
+        labels:
+          severity: critical
+          service: slackline
+        annotations:
+          summary: "slackline provider error rate exceeds 1%"
+          description: >-
+            Provider error rate has been above 1% for 5 minutes
+            (current value: {{ $value | humanizePercentage }}).
+
+      - alert: SlacklineJournalFsyncFailures
+        expr: increase(journal_fsync_failures_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          service: slackline
+        annotations:
+          summary: "slackline journal fsync failures detected"
+          description: >-
+            The journal reported {{ $value }} fsync failure(s) in the last
+            5 minutes. Intent durability is at risk.
+
+      - alert: SlacklineCircuitBreakerOpen
+        expr: max by (provider) (circuit_breaker_state) >= 2
+        for: 1m
+        labels:
+          severity: warning
+          service: slackline
+        annotations:
+          summary: "slackline circuit breaker is open for {{ $labels.provider }}"
+          description: >-
+            The circuit breaker for provider {{ $labels.provider }} has been
+            open for 1 minute; provider calls are being rejected locally.
