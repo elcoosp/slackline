@@ -22,6 +22,7 @@ import (
 
 	"github.com/elcoosp/slackline/internal/clock"
 	"github.com/elcoosp/slackline/internal/journal"
+	"github.com/elcoosp/slackline/internal/metrics"
 	sotel "github.com/elcoosp/slackline/internal/otel"
 	"github.com/elcoosp/slackline/internal/provider"
 	"github.com/elcoosp/slackline/internal/types"
@@ -31,6 +32,7 @@ import (
 // Default limits.
 const (
 	DefaultMaxBodyBytes      = 1 << 20
+	DefaultMaxResponseBytes  = 1 << 20
 	DefaultReadHeaderTimeout = 5 * time.Second
 	DefaultReadTimeout       = 10 * time.Second
 	DefaultWriteTimeout      = 30 * time.Second
@@ -48,11 +50,19 @@ type Config struct {
 	Estimates         types.Estimates
 	EstimatesFunc     func() types.Estimates
 	MaxBodyBytes      int64
+	MaxResponseBytes  int64
 	ReadHeaderTimeout time.Duration
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
 	IdleTimeout       time.Duration
 	ShutdownTimeout   time.Duration
+	AllowedOrigins    []string
+	AllowedMethods    []string
+	AllowedHeaders    []string
+	MaxAge            int
+	Rate              float64
+	Burst             float64
+	Metrics           *metrics.Registry
 }
 
 // DecisionExplain is the decision part of every response.
@@ -63,12 +73,13 @@ type DecisionExplain struct {
 	Remaining time.Duration `json:"remaining,omitempty"`
 }
 
-// Gateway serves /healthz, /metrics, /decide and /dispatch.
+// Gateway serves /healthz, /readyz, /metrics, /decide and /dispatch.
 type Gateway struct {
 	cfg     Config
 	mu      sync.Mutex
 	results map[string]cachedResult
-	metrics *metrics
+	metrics *gatewayMetrics
+	limiter *keyRateLimiter
 }
 
 type cachedResult struct {
@@ -87,6 +98,21 @@ func New(cfg Config) (*Gateway, error) {
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = DefaultMaxBodyBytes
 	}
+	if cfg.MaxResponseBytes <= 0 {
+		cfg.MaxResponseBytes = DefaultMaxResponseBytes
+	}
+	if len(cfg.AllowedMethods) == 0 {
+		cfg.AllowedMethods = append([]string(nil), defaultCORSMethods...)
+	}
+	if len(cfg.AllowedHeaders) == 0 {
+		cfg.AllowedHeaders = append([]string(nil), defaultCORSHeaders...)
+	}
+	if cfg.MaxAge <= 0 {
+		cfg.MaxAge = DefaultCORSMaxAge
+	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = metrics.NewRegistry()
+	}
 	if cfg.ReadHeaderTimeout <= 0 {
 		cfg.ReadHeaderTimeout = DefaultReadHeaderTimeout
 	}
@@ -102,18 +128,32 @@ func New(cfg Config) (*Gateway, error) {
 	if cfg.ShutdownTimeout <= 0 {
 		cfg.ShutdownTimeout = DefaultShutdownTimeout
 	}
-	return &Gateway{cfg: cfg, results: make(map[string]cachedResult), metrics: newMetrics()}, nil
+	g := &Gateway{
+		cfg:     cfg,
+		results: make(map[string]cachedResult),
+		metrics: newGatewayMetrics(cfg.Metrics),
+	}
+	if cfg.Rate > 0 {
+		g.limiter = newKeyRateLimiter(cfg.Rate, cfg.Burst, cfg.Clock)
+	}
+	for _, p := range cfg.Providers {
+		if p != nil {
+			g.metrics.setBreakerState(p.Name(), false)
+		}
+	}
+	return g, nil
 }
 
 // Handler returns the HTTP router.
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", g.handleHealthz)
+	mux.HandleFunc("/readyz", g.handleReadyz)
 	mux.HandleFunc("/metrics", g.handleMetrics)
 	mux.HandleFunc("/decide", g.HandleDecide)
 	mux.HandleFunc("/dispatch", g.HandleDispatch)
 	mux.HandleFunc("/", handleNotFound)
-	return withRequestID(mux)
+	return withRequestID(g.corsMiddleware(g.rateLimitMiddleware(mux)))
 }
 
 // Server returns an http.Server with the configured timeouts. The caller sets Addr.
@@ -164,6 +204,55 @@ func (g *Gateway) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+func (g *Gateway) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	checks := make(map[string]string)
+	failed := false
+	if j := g.cfg.Journal; j != nil {
+		if err := j.Sync(); err != nil {
+			checks["journal"] = err.Error()
+			failed = true
+		} else {
+			checks["journal"] = "ok"
+		}
+	}
+	providers := make(map[string]provider.Provider)
+	for _, p := range g.cfg.Providers {
+		if p != nil {
+			providers[p.Name()] = p
+		}
+	}
+	for name, p := range providers {
+		pinger, ok := p.(provider.Pinger)
+		if !ok {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		err := pinger.Ping(ctx)
+		cancel()
+		key := "provider:" + name
+		if err != nil {
+			checks[key] = err.Error()
+			failed = true
+		} else {
+			checks[key] = "ok"
+		}
+	}
+	status := "ready"
+	code := http.StatusOK
+	if failed {
+		status = "unavailable"
+		code = http.StatusServiceUnavailable
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]any{"status": status, "checks": checks})
 }
 
 func handleNotFound(w http.ResponseWriter, _ *http.Request) {
@@ -302,18 +391,19 @@ func (g *Gateway) HandleDecide(w http.ResponseWriter, r *http.Request) {
 
 	if cached, ok := g.lookup(key); ok {
 		g.metrics.incCacheReplay()
-		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Idempotency-Replayed", "true")
 		w.Header().Set("X-Slackline-Mode", cached.explain.Mode)
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeResultJSON(w, map[string]any{
 			"decision": cached.explain,
 			"result":   cached.result,
-		})
+		}, g.cfg.MaxResponseBytes)
 		return
 	}
 
 	now := g.cfg.Clock.Now()
+	decisionStart := now
 	dec := g.cfg.Policy.Decide(now, req.Task, req.Call, g.estimates())
+	g.metrics.observeDecisionLatency(g.cfg.Clock.Now().Sub(decisionStart).Seconds())
 	g.metrics.incDecision(dec.Mode.String())
 	explain := DecisionExplain{
 		Mode:      dec.Mode.String(),
@@ -379,13 +469,21 @@ func (g *Gateway) HandleDecide(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
-		writeSSE(w, flusher, "decision", explain)
+		_ = writeSSE(w, flusher, "decision", explain)
 	}
 
 	g.metrics.incProviderCall(prov.Name())
-	res, err := prov.Call(callCtx, req.Call)
+	var res provider.CallResult
+	if streamer, ok := prov.(provider.StreamingProvider); ok && sse {
+		res, err = streamer.CallStream(callCtx, req.Call, func(text string) error {
+			return writeSSE(w, flusher, "delta", map[string]string{"delta": text})
+		})
+	} else {
+		res, err = prov.Call(callCtx, req.Call)
+	}
 	if err != nil {
 		g.metrics.incProviderError(prov.Name())
+		g.metrics.setBreakerState(prov.Name(), true)
 		if g.cfg.Journal != nil {
 			_, _ = g.cfg.Journal.Append(journal.Record{
 				Type:           journal.TypeResult,
@@ -397,12 +495,13 @@ func (g *Gateway) HandleDecide(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		if sse {
-			writeSSE(w, flusher, "error", map[string]string{"error": err.Error()})
+			_ = writeSSE(w, flusher, "error", map[string]string{"error": err.Error()})
 			return
 		}
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	g.metrics.setBreakerState(prov.Name(), false)
 
 	if g.cfg.Journal != nil {
 		_, _ = g.cfg.Journal.Append(journal.Record{
@@ -423,14 +522,13 @@ func (g *Gateway) HandleDecide(w http.ResponseWriter, r *http.Request) {
 	g.store(key, cachedResult{explain: explain, result: res})
 
 	if sse {
-		writeSSE(w, flusher, "result", res)
+		_ = writeSSE(w, flusher, "result", res)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeResultJSON(w, map[string]any{
 		"decision": explain,
 		"result":   res,
-	})
+	}, g.cfg.MaxResponseBytes)
 }
 
 // HandleDispatch bypasses policy and calls the provider directly.
@@ -480,9 +578,11 @@ func (g *Gateway) HandleDispatch(w http.ResponseWriter, r *http.Request) {
 	res, err := prov.Call(r.Context(), req.Call)
 	if err != nil {
 		g.metrics.incProviderError(prov.Name())
+		g.metrics.setBreakerState(prov.Name(), true)
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	g.metrics.setBreakerState(prov.Name(), false)
 	if g.cfg.Journal != nil {
 		_, _ = g.cfg.Journal.Append(journal.Record{
 			Type:           journal.TypeResult,
@@ -493,8 +593,7 @@ func (g *Gateway) HandleDispatch(w http.ResponseWriter, r *http.Request) {
 			Latency:        int64(res.Latency),
 		})
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]provider.CallResult{"result": res})
+	writeResultJSON(w, map[string]provider.CallResult{"result": res}, g.cfg.MaxResponseBytes)
 }
 
 func (g *Gateway) lookup(key string) (cachedResult, bool) {
@@ -512,13 +611,30 @@ func (g *Gateway) store(key string, c cachedResult) {
 	}
 }
 
-func writeSSE(w http.ResponseWriter, f http.Flusher, event string, payload any) {
+func writeResultJSON(w http.ResponseWriter, payload any, maxBytes int64) {
 	b, err := json.Marshal(payload)
 	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to encode response")
 		return
 	}
-	_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b)
+	if maxBytes > 0 && int64(len(b)) > maxBytes {
+		writeError(w, http.StatusBadGateway, "response body exceeds configured limit")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(append(b, '\n'))
+}
+
+func writeSSE(w http.ResponseWriter, f http.Flusher, event string, payload any) error {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b); err != nil {
+		return err
+	}
 	if f != nil {
 		f.Flush()
 	}
+	return nil
 }
