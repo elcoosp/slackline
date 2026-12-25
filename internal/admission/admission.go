@@ -7,7 +7,10 @@ package admission
 import (
 	"container/heap"
 	"errors"
+	"fmt"
+	"math"
 	"sync"
+	"time"
 
 	"github.com/elcoosp/slackline/internal/clock"
 	"github.com/elcoosp/slackline/internal/journal"
@@ -21,12 +24,18 @@ const (
 	DefaultBurst      = 10
 )
 
+// quotaWindow is the fixed window length used by TenantConfig.QuotaPerMinute.
+const quotaWindow = int64(time.Minute)
+
 // TenantConfig configures one tenant's bucket.
 type TenantConfig struct {
 	// Rate is tokens per second. Zero or negative disables the rate limit.
 	Rate float64
 	// Burst is the bucket capacity; zero means DefaultBurst when Rate > 0.
 	Burst float64
+	// QuotaPerMinute caps admitted calls per fixed one-minute window. Zero
+	// disables the quota. Calls over the quota are shed immediately.
+	QuotaPerMinute int
 }
 
 // Config configures the admission controller.
@@ -127,6 +136,10 @@ type bucket struct {
 	burst  float64
 	tokens float64
 	last   int64
+
+	quota       int
+	windowStart int64
+	windowCount int
 }
 
 func newBucket(cfg TenantConfig, now int64) *bucket {
@@ -135,7 +148,14 @@ func newBucket(cfg TenantConfig, now int64) *bucket {
 	if rate > 0 && burst <= 0 {
 		burst = DefaultBurst
 	}
-	return &bucket{rate: rate, burst: burst, tokens: burst, last: now}
+	return &bucket{
+		rate:        rate,
+		burst:       burst,
+		tokens:      burst,
+		last:        now,
+		quota:       cfg.QuotaPerMinute,
+		windowStart: now,
+	}
 }
 
 func (b *bucket) allow(now int64) bool {
@@ -155,6 +175,22 @@ func (b *bucket) allow(now int64) bool {
 	}
 	return false
 }
+
+// quotaAvailable reports whether the tenant still has quota in the current
+// minute window, resetting the window when it has elapsed.
+func (b *bucket) quotaAvailable(now int64) bool {
+	if b.quota <= 0 {
+		return true
+	}
+	if now-b.windowStart >= quotaWindow || now < b.windowStart {
+		b.windowStart = now
+		b.windowCount = 0
+	}
+	return b.windowCount < b.quota
+}
+
+// consumeQuota records one admitted call in the current window.
+func (b *bucket) consumeQuota() { b.windowCount++ }
 
 // Admission is the admission controller. It is safe for concurrent use.
 type Admission struct {
@@ -177,7 +213,7 @@ func New(cfg Config) (*Admission, error) {
 	if cfg.MaxQueue <= 0 {
 		cfg.MaxQueue = DefaultMaxQueue
 	}
-	if cfg.Default.Rate == 0 && cfg.Default.Burst == 0 {
+	if cfg.Default.Rate == 0 && cfg.Default.Burst == 0 && cfg.Default.QuotaPerMinute == 0 {
 		cfg.Default = TenantConfig{Rate: DefaultRate, Burst: DefaultBurst}
 	}
 	a := &Admission{
@@ -191,6 +227,67 @@ func New(cfg Config) (*Admission, error) {
 	return a, nil
 }
 
+// SetTenantConfig installs or updates a tenant's bucket and quota at runtime,
+// for example after a configuration hot reload. Existing token balance is
+// preserved and clamped to the new burst; a rate change restarts refill
+// accounting at the current time, and an unlimited tenant that becomes limited
+// starts with a full bucket. The change applies to future submissions and to
+// queued calls released by Drain.
+//
+// It returns an error for an empty tenant name, invalid parameters, or when
+// creating a new tenant would exceed MaxTenants.
+func (a *Admission) SetTenantConfig(tenant string, cfg TenantConfig) error {
+	if tenant == "" {
+		return errors.New("admission: empty tenant")
+	}
+	if math.IsNaN(cfg.Rate) || math.IsInf(cfg.Rate, 0) || cfg.Rate < 0 {
+		return fmt.Errorf("admission: invalid rate %v", cfg.Rate)
+	}
+	if math.IsNaN(cfg.Burst) || math.IsInf(cfg.Burst, 0) || cfg.Burst < 0 {
+		return fmt.Errorf("admission: invalid burst %v", cfg.Burst)
+	}
+	if cfg.QuotaPerMinute < 0 {
+		return fmt.Errorf("admission: invalid quota %d", cfg.QuotaPerMinute)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cfg.Tenants == nil {
+		a.cfg.Tenants = make(map[string]TenantConfig)
+	}
+	now := a.cfg.Clock.Now().UnixNano()
+	b, ok := a.buckets[tenant]
+	if !ok {
+		if len(a.buckets) >= a.cfg.MaxTenants {
+			return fmt.Errorf("admission: tenant cap reached (%d)", a.cfg.MaxTenants)
+		}
+		a.cfg.Tenants[tenant] = cfg
+		a.buckets[tenant] = newBucket(cfg, now)
+		return nil
+	}
+	a.cfg.Tenants[tenant] = cfg
+	rate := cfg.Rate
+	burst := cfg.Burst
+	if rate > 0 && burst <= 0 {
+		burst = DefaultBurst
+	}
+	wasUnlimited := b.rate <= 0
+	if b.rate != rate {
+		b.last = now
+	}
+	b.rate = rate
+	b.burst = burst
+	switch {
+	case rate <= 0:
+		b.tokens = burst
+	case wasUnlimited:
+		b.tokens = burst
+	case b.tokens > burst:
+		b.tokens = burst
+	}
+	b.quota = cfg.QuotaPerMinute
+	return nil
+}
+
 // Submit asks for admission of one call.
 func (a *Admission) Submit(req Request) Result {
 	a.mu.Lock()
@@ -201,7 +298,12 @@ func (a *Admission) Submit(req Request) Result {
 		a.recordLocked(journal.TypeAdmission, req, "shed", "tenant cap reached")
 		return Result{Outcome: Shed, Reason: "tenant cap reached"}
 	}
+	if !b.quotaAvailable(now) {
+		a.recordLocked(journal.TypeAdmission, req, "shed", "tenant quota exceeded")
+		return Result{Outcome: Shed, Reason: "tenant quota exceeded"}
+	}
 	if b.allow(now) {
+		b.consumeQuota()
 		a.recordLocked(journal.TypeAdmission, req, "accepted", "token granted")
 		return Result{Outcome: Accepted, Reason: "token granted"}
 	}
@@ -253,7 +355,7 @@ func (a *Admission) Drain(max int) []Grant {
 			continue
 		}
 		b := a.buckets[e.req.Tenant]
-		if b == nil || !b.allow(now) {
+		if b == nil || !b.quotaAvailable(now) || !b.allow(now) {
 			skipped = append(skipped, e)
 			if e.class == 0 {
 				// Never let a deferrable call jump ahead of a waiting
@@ -262,6 +364,7 @@ func (a *Admission) Drain(max int) []Grant {
 			}
 			continue
 		}
+		b.consumeQuota()
 		delete(a.coalesce, e.req.IdempotencyKey)
 		a.recordLocked(journal.TypeAdmission, e.req, "accepted", "queued call released")
 		grants = append(grants, Grant{Request: e.req, At: now})
