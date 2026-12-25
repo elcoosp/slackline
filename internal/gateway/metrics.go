@@ -1,76 +1,67 @@
 package gateway
 
 import (
-	"fmt"
+	"bytes"
 	"net/http"
-	"sort"
 	"strings"
-	"sync"
+
+	"github.com/elcoosp/slackline/internal/metrics"
 )
 
-type metrics struct {
-	mu             sync.Mutex
-	decisions      map[string]uint64
-	providerCalls  map[string]uint64
-	providerErrors map[string]uint64
-	cacheReplays   uint64
+type gatewayMetrics struct {
+	reg             *metrics.Registry
+	decisions       *metrics.CounterVec
+	providerCalls   *metrics.CounterVec
+	providerErrors  *metrics.CounterVec
+	cacheReplays    *metrics.CounterVec
+	dedupHits       *metrics.CounterVec
+	rateLimited     *metrics.CounterVec
+	decisionLatency *metrics.HistogramVec
+	breakerState    *metrics.GaugeVec
 }
 
-func newMetrics() *metrics {
-	return &metrics{
-		decisions:      make(map[string]uint64),
-		providerCalls:  make(map[string]uint64),
-		providerErrors: make(map[string]uint64),
+func newGatewayMetrics(reg *metrics.Registry) *gatewayMetrics {
+	m := &gatewayMetrics{
+		reg:             reg,
+		decisions:       reg.CounterVec("decisions_total", "Policy decisions by mode."),
+		providerCalls:   reg.CounterVec("provider_calls_total", "Provider calls started, by provider."),
+		providerErrors:  reg.CounterVec("provider_errors_total", "Provider calls that returned an error, by provider."),
+		cacheReplays:    reg.CounterVec("cache_replays_total", "Idempotent decide requests served from cache."),
+		dedupHits:       reg.CounterVec("dedup_hits_total", "Idempotent decide requests deduplicated by idempotency key."),
+		rateLimited:     reg.CounterVec("api_key_rate_limited_total", "Requests rejected by per-API-key rate limiting."),
+		decisionLatency: reg.HistogramVec("decision_latency_seconds", "Policy decision latency in seconds.", nil),
+		breakerState:    reg.GaugeVec("circuit_breaker_state", "Provider circuit breaker state (0 closed, 1 open)."),
 	}
+	m.cacheReplays.Add("", 0)
+	m.dedupHits.Add("", 0)
+	m.rateLimited.Add("", 0)
+	return m
 }
 
-func (m *metrics) incDecision(mode string) {
-	m.mu.Lock()
-	m.decisions[mode]++
-	m.mu.Unlock()
+func (m *gatewayMetrics) incDecision(mode string)          { m.decisions.Inc(mode) }
+func (m *gatewayMetrics) incProviderCall(provider string)  { m.providerCalls.Inc(provider) }
+func (m *gatewayMetrics) incProviderError(provider string) { m.providerErrors.Inc(provider) }
+func (m *gatewayMetrics) incCacheReplay() {
+	m.cacheReplays.Inc("")
+	m.dedupHits.Inc("")
 }
-
-func (m *metrics) incProviderCall(provider string) {
-	m.mu.Lock()
-	m.providerCalls[provider]++
-	m.mu.Unlock()
+func (m *gatewayMetrics) incRateLimited() { m.rateLimited.Inc("") }
+func (m *gatewayMetrics) observeDecisionLatency(seconds float64) {
+	m.decisionLatency.Observe("", seconds)
 }
-
-func (m *metrics) incProviderError(provider string) {
-	m.mu.Lock()
-	m.providerErrors[provider]++
-	m.mu.Unlock()
-}
-
-func (m *metrics) incCacheReplay() {
-	m.mu.Lock()
-	m.cacheReplays++
-	m.mu.Unlock()
-}
-
-type metricsSnapshot struct {
-	decisions      map[string]uint64
-	providerCalls  map[string]uint64
-	providerErrors map[string]uint64
-	cacheReplays   uint64
-}
-
-func (m *metrics) snapshot() metricsSnapshot {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	cp := func(src map[string]uint64) map[string]uint64 {
-		dst := make(map[string]uint64, len(src))
-		for k, v := range src {
-			dst[k] = v
-		}
-		return dst
+func (m *gatewayMetrics) setBreakerState(provider string, open bool) {
+	if open {
+		m.breakerState.Set(provider, 1)
+		return
 	}
-	return metricsSnapshot{
-		decisions:      cp(m.decisions),
-		providerCalls:  cp(m.providerCalls),
-		providerErrors: cp(m.providerErrors),
-		cacheReplays:   m.cacheReplays,
-	}
+	m.breakerState.Set(provider, 0)
+}
+
+var metricLabelKeys = map[string]string{
+	"decisions_total":       "mode",
+	"provider_calls_total":  "provider",
+	"provider_errors_total": "provider",
+	"circuit_breaker_state": "provider",
 }
 
 func (g *Gateway) handleMetrics(w http.ResponseWriter, r *http.Request) {
@@ -79,44 +70,37 @@ func (g *Gateway) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	snap := g.metrics.snapshot()
-	var b strings.Builder
-	writeMetricFamily(&b, "decisions_total", "Policy decisions by mode.", "mode", snap.decisions)
-	writeMetricFamily(&b, "provider_calls_total", "Provider calls started, by provider.", "provider", snap.providerCalls)
-	writeMetricFamily(&b, "provider_errors_total", "Provider calls that returned an error, by provider.", "provider", snap.providerErrors)
-	fmt.Fprintf(&b, "# HELP cache_replays_total Idempotent decide requests served from cache.\n")
-	fmt.Fprintf(&b, "# TYPE cache_replays_total counter\n")
-	fmt.Fprintf(&b, "cache_replays_total %d\n", snap.cacheReplays)
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	_, _ = w.Write([]byte(b.String()))
+	_, _ = w.Write([]byte(renderMetrics(g.metrics.reg)))
 }
 
-func writeMetricFamily(b *strings.Builder, name, help, label string, values map[string]uint64) {
-	fmt.Fprintf(b, "# HELP %s %s\n", name, help)
-	fmt.Fprintf(b, "# TYPE %s counter\n", name)
-	keys := make([]string, 0, len(values))
-	for k := range values {
-		keys = append(keys, k)
+// renderMetrics renders the shared registry and rewrites the registry's generic
+// "label" key into the Prometheus label name each gateway family has always
+// used, keeping the /metrics exposition stable.
+func renderMetrics(reg *metrics.Registry) string {
+	var buf bytes.Buffer
+	reg.Render(&buf)
+	rendered := strings.TrimSuffix(buf.String(), "\n")
+	if rendered == "" {
+		return ""
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		fmt.Fprintf(b, "%s{%s=\"%s\"} %d\n", name, label, escapeLabel(k), values[k])
-	}
-}
-
-func escapeLabel(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		switch r {
-		case '\\':
-			b.WriteString(`\\`)
-		case '"':
-			b.WriteString(`\"`)
-		case '\n':
-			b.WriteString(`\n`)
-		default:
-			b.WriteRune(r)
+	var out strings.Builder
+	for _, line := range strings.Split(rendered, "\n") {
+		if !strings.HasPrefix(line, "#") && line != "" {
+			name := line
+			if i := strings.IndexAny(line, "{ "); i >= 0 {
+				name = line[:i]
+			}
+			base := name
+			for _, suffix := range []string{"_bucket", "_sum", "_count"} {
+				base = strings.TrimSuffix(base, suffix)
+			}
+			if key, ok := metricLabelKeys[base]; ok {
+				line = strings.Replace(line, "{label=", "{"+key+"=", 1)
+			}
 		}
+		out.WriteString(line)
+		out.WriteByte('\n')
 	}
-	return b.String()
+	return out.String()
 }
