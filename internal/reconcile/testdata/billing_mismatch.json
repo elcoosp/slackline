@@ -1,0 +1,12 @@
+{
+  "entries": [
+    {"charge_id": "ch-001", "idempotency_key": "idem-001", "amount": 0.05},
+    {"charge_id": "ch-002", "idempotency_key": "idem-002", "amount": 0.07},
+    {"charge_id": "ch-003", "idempotency_key": "idem-003", "amount": 0.04},
+    {"charge_id": "ch-004", "idempotency_key": "idem-003", "amount": 0.04},
+    {"charge_id": "ch-005", "idempotency_key": "idem-005", "amount": 0.03},
+    {"charge_id": "ch-006", "idempotency_key": "idem-006", "amount": 0.05},
+    {"charge_id": "ch-006", "idempotency_key": "idem-006", "amount": 0.05},
+    {"charge_id": "ch-007", "idempotency_key": "idem-007", "amount": 0.05002}
+  ]
+}

@@ -39,6 +39,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 			return fmt.Errorf("usage: slackline explain [-journal path] <task>")
 		}
 		return explain.Task(*journalPath, fs.Arg(0), stdout)
+	case "reconcile":
+		return runReconcile(args[1:], stdout, stderr)
 	case "sweep":
 		return runSweep(args[1:], stdout, stderr)
 	case "bench":
@@ -58,6 +60,8 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "usage: slackline <command> [flags]")
 	fmt.Fprintln(w, "  demo                                run the deterministic policy demo")
 	fmt.Fprintln(w, "  explain [-journal path] <task>      explain a task from the journal")
+	fmt.Fprintln(w, "  reconcile -journal path -billing path [-csv] [-json]")
+	fmt.Fprintln(w, "                                      reconcile journal charges against a billing export")
 	fmt.Fprintln(w, "  sweep [-out dir] [-seeds n]         run the simulator sweep and write Pareto figures")
 	fmt.Fprintln(w, "  bench [-out file] [-n iters]        measure throughput/latency and write bench/ledger.jsonl")
 	fmt.Fprintln(w, "  tradeoffs [-in doc.json] [-out md]  regenerate docs/trade-offs.md from sweep JSON")

@@ -1,0 +1,9 @@
+idempotency_key,amount,charge_id
+idem-001,0.05,ch-001
+idem-002,0.07,ch-002
+idem-003,0.04,ch-003
+idem-003,0.04,ch-004
+idem-005,0.03,ch-005
+idem-006,0.05,ch-006
+idem-006,0.05,ch-006
+idem-007,0.05002,ch-007

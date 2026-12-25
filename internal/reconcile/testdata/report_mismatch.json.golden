@@ -1,0 +1,129 @@
+{
+  "journal_path": "testdata/journal.wal",
+  "billing_path": "testdata/billing_mismatch.json",
+  "format": "json",
+  "abs_tolerance": 0.000001,
+  "percent_tolerance": 0.1,
+  "entries": [
+    {
+      "idempotency_key": "idem-001",
+      "ledger": 0.05,
+      "billed": 0.05,
+      "delta": 0,
+      "percent": 0,
+      "ledger_charges": 1,
+      "billed_charges": 1,
+      "ignored_duplicate_charges": 0,
+      "duplicate": false,
+      "status": "match",
+      "providers": [
+        "rt"
+      ]
+    },
+    {
+      "idempotency_key": "idem-002",
+      "ledger": 0.05,
+      "billed": 0.07,
+      "delta": 0.020000000000000004,
+      "percent": 40.00000000000001,
+      "ledger_charges": 1,
+      "billed_charges": 1,
+      "ignored_duplicate_charges": 0,
+      "duplicate": false,
+      "status": "mismatch",
+      "providers": [
+        "rt"
+      ]
+    },
+    {
+      "idempotency_key": "idem-003",
+      "ledger": 0.08,
+      "billed": 0.08,
+      "delta": 0,
+      "percent": 0,
+      "ledger_charges": 2,
+      "billed_charges": 2,
+      "ignored_duplicate_charges": 0,
+      "duplicate": true,
+      "status": "match",
+      "providers": [
+        "batch",
+        "rt"
+      ]
+    },
+    {
+      "idempotency_key": "idem-004",
+      "ledger": 0.01,
+      "billed": 0,
+      "delta": -0.01,
+      "percent": -100,
+      "ledger_charges": 1,
+      "billed_charges": 0,
+      "ignored_duplicate_charges": 0,
+      "duplicate": false,
+      "status": "missing_in_billing",
+      "providers": [
+        "batch"
+      ]
+    },
+    {
+      "idempotency_key": "idem-005",
+      "ledger": 0,
+      "billed": 0.03,
+      "delta": 0.03,
+      "percent": 100,
+      "ledger_charges": 0,
+      "billed_charges": 1,
+      "ignored_duplicate_charges": 0,
+      "duplicate": false,
+      "status": "missing_in_ledger"
+    },
+    {
+      "idempotency_key": "idem-006",
+      "ledger": 0.05,
+      "billed": 0.05,
+      "delta": 0,
+      "percent": 0,
+      "ledger_charges": 1,
+      "billed_charges": 1,
+      "ignored_duplicate_charges": 1,
+      "duplicate": true,
+      "status": "match",
+      "providers": [
+        "rt"
+      ]
+    },
+    {
+      "idempotency_key": "idem-007",
+      "ledger": 0.05,
+      "billed": 0.05002,
+      "delta": 0.000019999999999999185,
+      "percent": 0.03999999999999837,
+      "ledger_charges": 1,
+      "billed_charges": 1,
+      "ignored_duplicate_charges": 0,
+      "duplicate": false,
+      "status": "match",
+      "providers": [
+        "rt"
+      ]
+    }
+  ],
+  "summary": {
+    "keys": 7,
+    "matched": 4,
+    "mismatched": 1,
+    "missing_in_billing": 1,
+    "missing_in_ledger": 1,
+    "duplicate_keys": 2,
+    "ignored_duplicate_charges": 1,
+    "journal_records": 8,
+    "journal_truncated": 0,
+    "journal_skipped_no_key": 0,
+    "ledger_total": 0.29,
+    "billed_total": 0.33002000000000004,
+    "delta_total": 0.040020000000000056,
+    "match_rate_percent": 57.14285714285714,
+    "unexplained": 3
+  }
+}
