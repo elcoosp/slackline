@@ -16,6 +16,8 @@ type Call struct {
 	Step           int
 	IdempotencyKey string
 	Deferrable     bool
+	// Prompt is the input text forwarded to real provider adapters.
+	Prompt string `json:"prompt,omitempty"`
 }
 
 // Mode represents the execution mode: Realtime, Batch or Reject.

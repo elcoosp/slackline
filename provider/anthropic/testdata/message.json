@@ -1,0 +1,1 @@
+{"id":"msg_redacted_1","type":"message","role":"assistant","model":"claude-3-5-sonnet-latest","content":[{"type":"text","text":"hello from claude"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":34}}

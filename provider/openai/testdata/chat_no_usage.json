@@ -1,0 +1,1 @@
+{"id":"chatcmpl-redacted-2","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"a response without usage fields"},"finish_reason":"stop"}]}
