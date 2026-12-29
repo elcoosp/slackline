@@ -15,6 +15,7 @@ import (
 
 	"github.com/elcoosp/slackline/internal/clock"
 	"github.com/elcoosp/slackline/internal/httpx"
+	"github.com/elcoosp/slackline/internal/metrics"
 	"github.com/elcoosp/slackline/internal/types"
 )
 
@@ -259,5 +260,23 @@ func TestPing(t *testing.T) {
 func TestNewRequiresAPIKey(t *testing.T) {
 	if _, err := New(Config{}); err == nil {
 		t.Fatal("missing API key accepted")
+	}
+}
+
+func TestRateLimitHeadersPublishGauge(t *testing.T) {
+	body := readFixture(t, "chat.json")
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("x-ratelimit-limit-requests", "100")
+		w.Header().Set("x-ratelimit-remaining-requests", "42")
+		w.Header().Set("x-ratelimit-reset-requests", "2s")
+		_, _ = w.Write(body)
+	})
+	reg := metrics.NewRegistry()
+	p := newAdapter(t, srv.URL, func(c *Config) { c.Metrics = reg })
+	if _, err := p.Call(context.Background(), types.Call{IdempotencyKey: "k", Prompt: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := reg.GaugeVec("rate_limit_remaining", "").ValueLabels(map[string]string{"provider": "openai"}); got != 42 {
+		t.Fatalf("rate_limit_remaining = %v, want 42", got)
 	}
 }

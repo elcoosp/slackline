@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-29
+
+### Added
+
+- Proactive rate-limit compliance for real providers: OpenAI and Anthropic
+  adapters parse vendor rate-limit headers, publish `rate_limit_remaining`, wait
+  until the reset when the last response reported zero remaining (within the
+  retry budget), and fail fast with `httpx.ErrRateLimited` when the reset is
+  further away. Gemini exposes no rate-limit headers.
+
 ## [0.2.0] - 2026-12-25
 
 Real-world integration release: real provider adapters, secrets/config, observability

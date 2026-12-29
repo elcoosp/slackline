@@ -412,6 +412,19 @@
         "internal/costanomaly: Welford \u003e2-sigma detector; slackline reconcile CLI",
         "docs/COST_ATTRIBUTION.md"
       ]
+    },
+    {
+      "id": "SL-W06",
+      "status": "done",
+      "gate": "real-integration",
+      "deps": [
+        "SL-W05"
+      ],
+      "evidence": [
+        "httpx parses rate-limit headers, stores per-provider state, publishes rate_limit_remaining gauge",
+        "proactive wait until reset when remaining=0 within Retry.MaxDelay; fail fast with ErrRateLimited beyond it",
+        "OpenAI x-ratelimit-*-requests and Anthropic anthropic-ratelimit-requests-* parsers wired and tested"
+      ]
     }
   ]
 }

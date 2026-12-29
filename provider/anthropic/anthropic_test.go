@@ -15,6 +15,7 @@ import (
 
 	"github.com/elcoosp/slackline/internal/clock"
 	"github.com/elcoosp/slackline/internal/httpx"
+	"github.com/elcoosp/slackline/internal/metrics"
 	"github.com/elcoosp/slackline/internal/types"
 )
 
@@ -173,5 +174,24 @@ func TestPing(t *testing.T) {
 	p := newAdapter(t, srv.URL, nil)
 	if err := p.Ping(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRateLimitHeadersPublishGauge(t *testing.T) {
+	body := fixture(t, "message.json")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("anthropic-ratelimit-requests-limit", "50")
+		w.Header().Set("anthropic-ratelimit-requests-remaining", "7")
+		w.Header().Set("anthropic-ratelimit-requests-reset", "2026-12-29T16:00:00Z")
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+	reg := metrics.NewRegistry()
+	p := newAdapter(t, srv.URL, func(c *Config) { c.Metrics = reg })
+	if _, err := p.Call(context.Background(), types.Call{IdempotencyKey: "k", Prompt: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := reg.GaugeVec("rate_limit_remaining", "").ValueLabels(map[string]string{"provider": "anthropic"}); got != 7 {
+		t.Fatalf("rate_limit_remaining = %v, want 7", got)
 	}
 }

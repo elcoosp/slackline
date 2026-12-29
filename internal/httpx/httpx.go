@@ -242,24 +242,41 @@ func (r RetryPolicy) defaults() RetryPolicy {
 
 // Client executes provider HTTP calls with retries and a circuit breaker.
 type Client struct {
-	HTTP    *http.Client
-	Timeout time.Duration
-	Retry   RetryPolicy
-	Breaker *Breaker
-	Clock   clock.Clock
-	Metrics *metrics.Registry
+	HTTP            *http.Client
+	Timeout         time.Duration
+	Retry           RetryPolicy
+	Breaker         *Breaker
+	Clock           clock.Clock
+	Metrics         *metrics.Registry
+	RateLimitParser RateLimitParser
 
-	rng *rand.Rand
+	rng    *rand.Rand
+	rlMu   sync.Mutex
+	limits map[string]RateLimit
 }
+
+// RateLimit is the provider rate-limit state parsed from response headers.
+type RateLimit struct {
+	HasLimit     bool
+	Limit        int
+	HasRemaining bool
+	Remaining    int
+	HasReset     bool
+	Reset        time.Time
+}
+
+// RateLimitParser extracts a provider's rate-limit headers.
+type RateLimitParser func(h http.Header, now time.Time) RateLimit
 
 // ClientConfig configures a Client.
 type ClientConfig struct {
-	HTTPClient *http.Client
-	Timeout    time.Duration
-	Retry      RetryPolicy
-	Breaker    *Breaker
-	Clock      clock.Clock
-	Metrics    *metrics.Registry
+	HTTPClient      *http.Client
+	Timeout         time.Duration
+	Retry           RetryPolicy
+	Breaker         *Breaker
+	Clock           clock.Clock
+	Metrics         *metrics.Registry
+	RateLimitParser RateLimitParser
 }
 
 // NewClient builds a Client with defaults.
@@ -275,13 +292,15 @@ func NewClient(cfg ClientConfig) *Client {
 		cfg.Clock = clock.NewReal()
 	}
 	return &Client{
-		HTTP:    cfg.HTTPClient,
-		Timeout: cfg.Timeout,
-		Retry:   cfg.Retry,
-		Breaker: cfg.Breaker,
-		Clock:   cfg.Clock,
-		Metrics: cfg.Metrics,
-		rng:     rand.New(rand.NewSource(cfg.Retry.Seed)),
+		HTTP:            cfg.HTTPClient,
+		Timeout:         cfg.Timeout,
+		Retry:           cfg.Retry,
+		Breaker:         cfg.Breaker,
+		Clock:           cfg.Clock,
+		Metrics:         cfg.Metrics,
+		RateLimitParser: cfg.RateLimitParser,
+		rng:             rand.New(rand.NewSource(cfg.Retry.Seed)),
+		limits:          make(map[string]RateLimit),
 	}
 }
 
@@ -303,6 +322,9 @@ func (c *Client) Do(ctx context.Context, provider, op string, build func(context
 			return &Error{Provider: provider, Op: op, Cause: ErrCircuitOpen}
 		}
 		c.recordBreakerState(provider)
+		if err := c.waitForLimit(ctx, provider); err != nil {
+			return err
+		}
 		req, err := build(ctx)
 		if err != nil {
 			return &Error{Provider: provider, Op: op, Cause: ErrInvalidRequest, Message: err.Error()}
@@ -333,6 +355,7 @@ func (c *Client) Do(ctx context.Context, provider, op string, build func(context
 			return lastErr
 		}
 		requestID := resp.Header.Get("x-request-id")
+		c.observeRateLimit(provider, resp.Header)
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			err := consume(resp)
 			closeBody(resp)
@@ -395,6 +418,51 @@ func (c *Client) Do(ctx context.Context, provider, op string, build func(context
 
 // sleepBackoff waits base*2^attempt plus seeded jitter, or retryAfter when set.
 // It returns false if the context is cancelled first.
+// observeRateLimit stores the parsed rate-limit state and publishes the gauge.
+func (c *Client) observeRateLimit(provider string, h http.Header) {
+	if c.RateLimitParser == nil {
+		return
+	}
+	rl := c.RateLimitParser(h, c.Clock.Now())
+	if !rl.HasLimit && !rl.HasRemaining && !rl.HasReset {
+		return
+	}
+	c.rlMu.Lock()
+	c.limits[provider] = rl
+	c.rlMu.Unlock()
+	if c.Metrics != nil && rl.HasRemaining {
+		c.Metrics.GaugeVec("rate_limit_remaining", "Remaining provider rate-limit tokens, by provider.").
+			SetLabels(map[string]string{"provider": provider}, float64(rl.Remaining))
+	}
+}
+
+// waitForLimit waits proactively when the last observed headers reported zero
+// remaining requests and a reset time within the retry budget. A reset further
+// out fails fast with ErrRateLimited instead of busy-looping.
+func (c *Client) waitForLimit(ctx context.Context, provider string) error {
+	c.rlMu.Lock()
+	rl := c.limits[provider]
+	c.rlMu.Unlock()
+	if !rl.HasRemaining || rl.Remaining > 0 || !rl.HasReset {
+		return nil
+	}
+	wait := rl.Reset.Sub(c.Clock.Now())
+	if wait <= 0 {
+		return nil
+	}
+	if wait > c.Retry.MaxDelay {
+		return &Error{Provider: provider, Op: "rate_limit", Cause: ErrRateLimited, RetryAfter: wait, Message: "proactive backoff: rate limit exhausted"}
+	}
+	t := c.Clock.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-t.C():
+		return nil
+	case <-ctx.Done():
+		return &Error{Provider: provider, Op: "rate_limit", Cause: ErrTimeout, Message: "cancelled while waiting for rate limit reset"}
+	}
+}
+
 func closeBody(resp *http.Response) {
 	_ = resp.Body.Close() //nolint:gosec // best-effort close after reading the response
 }

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -84,6 +85,7 @@ func New(cfg Config) (*Provider, error) {
 	client := httpx.NewClient(httpx.ClientConfig{
 		HTTPClient: cfg.HTTPClient, Timeout: cfg.Timeout, Retry: cfg.Retry,
 		Breaker: breaker, Clock: cfg.Clock, Metrics: cfg.Metrics,
+		RateLimitParser: parseRateLimit,
 	})
 	return &Provider{cfg: cfg, client: client, clk: cfg.Clock}, nil
 }
@@ -144,6 +146,29 @@ func (p *Provider) build(ctx context.Context, call types.Call, stream bool) (*ht
 		req.Header.Set("Idempotency-Key", call.IdempotencyKey)
 	}
 	return req, nil
+}
+
+// parseRateLimit reads the anthropic-ratelimit-* headers (reset is RFC3339).
+func parseRateLimit(h http.Header, now time.Time) httpx.RateLimit {
+	var rl httpx.RateLimit
+	if v := h.Get("anthropic-ratelimit-requests-limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			rl.HasLimit, rl.Limit = true, n
+		}
+	}
+	if v := h.Get("anthropic-ratelimit-requests-remaining"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			rl.HasRemaining, rl.Remaining = true, n
+		}
+	}
+	if v := h.Get("anthropic-ratelimit-requests-reset"); v != "" {
+		if t, err := time.Parse(time.RFC3339, v); err == nil {
+			rl.HasReset, rl.Reset = true, t
+		} else if d, err := time.ParseDuration(v); err == nil {
+			rl.HasReset, rl.Reset = true, now.Add(d)
+		}
+	}
+	return rl
 }
 
 func parseError(_ int, body []byte) (string, error) {

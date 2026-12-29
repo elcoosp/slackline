@@ -82,8 +82,9 @@ and unit-tested through `otel.Metrics`. After the integration merge, the gateway
 breaker state), the real provider adapters (`cost_usd_total`,
 `circuit_breaker_state` via `internal/httpx`) and the journal
 (`journal_fsync_failures_total` via `journal.Options.Metrics`) record these series
-on the shared registry. The provider `rate_limit_remaining` gauge and the OTLP
-metric exporter are wired at the deploy layer. Until those call sites are
+on the shared registry. The provider `rate_limit_remaining` gauge is published from adapter rate-limit
+headers (OpenAI/Anthropic; Gemini exposes none), and the OTLP metric exporter is
+wired at the deploy layer. Until those call sites are
 attached in your deployment, the corresponding
 dashboard panels render "no data" in staging. The JSON and alert rules are
 already aligned to these exact names.

@@ -66,6 +66,12 @@ The simulated provider remains the default in every test: point adapters at an
   OutputPer1M / 1e6`, using the provider's usage object; when usage is absent a
   conservative four-bytes-per-token estimate is used. Prices are configuration,
   not hardcoded.
+- **Rate-limit compliance**: the client parses each vendor's rate-limit headers
+  (OpenAI `x-ratelimit-*-requests`, Anthropic `anthropic-ratelimit-requests-*`)
+  into `httpx.RateLimit`, publishes `rate_limit_remaining{provider}` and, when
+  the last response reported zero remaining with a reset inside `Retry.MaxDelay`,
+  sleeps proactively until the reset before issuing the next request. A reset
+  further out fails fast with `httpx.ErrRateLimited` instead of busy-looping.
 - **Health**: `Ping(ctx)` performs a lightweight `GET /models` request used by
   the gateway readiness probe.
 - **Secrets**: API keys are only sent in headers (`Authorization: Bearer`,
