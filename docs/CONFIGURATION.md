@@ -18,8 +18,10 @@ clock directly.
    unknown fields and trailing data rejected, validates every field with its
    dotted path in the error message, and applies the defaults below.
 2. Hand the parsed values to the runtime components:
+   `bootstrap.Build(ctx, cfg, opts)` builds one provider per mode (a real
+   vendor adapter when `real_providers` claims the mode, otherwise the
+   simulated provider from `providers.<mode>`),
    `cfg.TenantConfigs()` feeds `admission.Config`,
-   `cfg.ProviderConfigs()` feeds `provider.NewSimulated`,
    `cfg.Gateway` feeds `gateway.Config` (use the `*Timeout()` helpers), and
    `cfg.Timeouts` / `cfg.Retries` feed the client wrapper that calls providers.
 3. For hot reload, create a `config.Manager` and call `Start()`. It polls the
@@ -80,8 +82,9 @@ below.
 
 ### Providers
 
-Both `providers.realtime` and `providers.batch` are required. Each provider
-needs at least one price point and one latency point that form a valid CDF:
+`providers.realtime` and `providers.batch` are required unless a real vendor
+in `real_providers` claims that mode. Each simulated provider needs at least
+one price point and one latency point that form a valid CDF:
 
 - `fraction` is in `(0, 1]`, monotonically non-decreasing, and the last point
   must be exactly `1.0`.
@@ -90,6 +93,61 @@ needs at least one price point and one latency point that form a valid CDF:
 - `rate_limit` is calls per second (`0` disables rate limiting); `burst` is the
   token bucket capacity (`0` means `1` when `rate_limit > 0`).
 - `name` defaults to `realtime` or `batch`; `seed` seeds the deterministic RNG.
+
+### Real providers
+
+`real_providers` maps a vendor name (`openai`, `anthropic`, `gemini`) to the
+settings for a real adapter built by `internal/bootstrap`:
+
+```json
+"real_providers": {
+  "openai": {
+    "mode": "realtime",
+    "api_key": "OPENAI_API_KEY",
+    "model": "gpt-4o-mini",
+    "base_url": "https://api.openai.com/v1",
+    "max_tokens": 256,
+    "timeout_ms": 30000,
+    "price_input_per_1m": 0.15,
+    "price_output_per_1m": 0.60
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `api_key` | Required. The **name** of a secret resolved through `secrets`; never the literal key. |
+| `mode` | `realtime` (default) or `batch`. At most one vendor may claim each mode. |
+| `model` | Overrides the adapter default model. |
+| `base_url` | Overrides the vendor API root (proxies, test servers). |
+| `max_tokens` | Completion token cap; `0` uses the adapter default. |
+| `timeout_ms` | Per-call timeout; `0` uses `timeouts.<mode>_ms`. |
+| `price_input_per_1m`, `price_output_per_1m` | USD per million tokens used for usage-based cost. |
+
+A mode covered by a real vendor no longer needs its simulated provider block,
+and omitted mode blocks still resolve to the documented defaults. Real
+adapters get the configured `retries` policy and a circuit breaker (5
+consecutive failures open it for 30s, doubling to 5m). Startup fails with the
+secret key name, never its value, when a configured key cannot be resolved.
+
+### Secret resolution
+
+`secrets` selects how `real_providers.*.api_key` names are resolved:
+
+```json
+"secrets": {"provider": "env", "prefix": "SLACKLINE_"}
+```
+
+| `provider` | Required block | Behavior |
+|---|---|---|
+| `env` (default) | — | Reads `prefix + key` from the environment (`prefix` defaults to empty). |
+| `file` | `file` | JSON object of key names to values, loaded at startup. |
+| `vault` | `vault.path` | Vault KV v2; `addr` defaults to `VAULT_ADDR`, token to `VAULT_TOKEN`. Optional `mount` (default `secret`) and `namespace`. |
+| `cloudcli` | `cloudcli.command` | Runs a cloud CLI; `args` may contain `{key}`, `json_field` selects a dotted path in JSON output. |
+
+Blocks that do not belong to the selected provider are rejected so a
+misconfigured file fails at startup. No credential is ever stored in the
+configuration document.
 
 ### Tenants
 

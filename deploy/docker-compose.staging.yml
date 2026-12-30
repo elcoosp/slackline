@@ -11,6 +11,10 @@ services:
       SLACKLINE_JOURNAL: /var/lib/slackline/journal.wal
       OTEL_SERVICE_NAME: slackline-staging
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      # To run real providers, mount a config and set SLACKLINE_CONFIG, e.g.
+      #   SLACKLINE_CONFIG: /etc/slackline/config.json
+      #   volumes: ./staging/slackline.real.example.json:/etc/slackline/config.json:ro
+      # and provide the API key through the configured secret provider.
     ports:
       - "8080:8080"
     volumes:

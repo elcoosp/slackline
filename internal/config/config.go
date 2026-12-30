@@ -15,6 +15,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"sort"
 	"time"
 
 	"github.com/elcoosp/slackline/internal/admission"
@@ -43,12 +44,72 @@ const (
 
 // Config is the root configuration document.
 type Config struct {
-	Providers     Providers         `json:"providers"`
-	Tenants       map[string]Tenant `json:"tenants,omitempty"`
-	DefaultTenant *Tenant           `json:"default_tenant,omitempty"`
-	Gateway       Gateway           `json:"gateway"`
-	Timeouts      Timeouts          `json:"timeouts"`
-	Retries       Retries           `json:"retries"`
+	Providers     Providers               `json:"providers"`
+	RealProviders map[string]RealProvider `json:"real_providers,omitempty"`
+	Secrets       Secrets                 `json:"secrets,omitempty"`
+	Tenants       map[string]Tenant       `json:"tenants,omitempty"`
+	DefaultTenant *Tenant                 `json:"default_tenant,omitempty"`
+	Gateway       Gateway                 `json:"gateway"`
+	Timeouts      Timeouts                `json:"timeouts"`
+	Retries       Retries                 `json:"retries"`
+}
+
+// Secret provider names accepted in Secrets.Provider.
+const (
+	SecretProviderEnv      = "env"
+	SecretProviderFile     = "file"
+	SecretProviderVault    = "vault"
+	SecretProviderCloudCLI = "cloudcli"
+)
+
+// RealProvider configures one real vendor adapter. The map key is the vendor
+// name ("openai", "anthropic" or "gemini").
+type RealProvider struct {
+	// Mode selects the gateway mode the adapter serves: "realtime" (default)
+	// or "batch". At most one vendor may claim each mode.
+	Mode string `json:"mode,omitempty"`
+	// APIKey is the secret name resolved through the configured secret
+	// provider. It is never the literal key value.
+	APIKey string `json:"api_key"`
+	// Model overrides the adapter's default model.
+	Model string `json:"model,omitempty"`
+	// BaseURL overrides the vendor API root, for proxies and test servers.
+	BaseURL string `json:"base_url,omitempty"`
+	// MaxTokens caps completion tokens; zero selects the adapter default.
+	MaxTokens int `json:"max_tokens,omitempty"`
+	// TimeoutMS overrides the per-call timeout; zero uses the mode timeout.
+	TimeoutMS int64 `json:"timeout_ms,omitempty"`
+	// PriceInputPer1M and PriceOutputPer1M price tokens in USD per million.
+	PriceInputPer1M  float64 `json:"price_input_per_1m,omitempty"`
+	PriceOutputPer1M float64 `json:"price_output_per_1m,omitempty"`
+}
+
+// Secrets configures how vendor API keys are resolved. Provider selects the
+// backing store; the matching block carries its settings.
+type Secrets struct {
+	Provider string          `json:"provider,omitempty"`
+	Prefix   string          `json:"prefix,omitempty"`
+	File     string          `json:"file,omitempty"`
+	Vault    *VaultSecret    `json:"vault,omitempty"`
+	CloudCLI *CloudCLISecret `json:"cloudcli,omitempty"`
+}
+
+// VaultSecret configures the Vault KV v2 secret provider. The Vault token and
+// address default to VAULT_TOKEN and VAULT_ADDR, so no credential is ever
+// stored in the configuration file.
+type VaultSecret struct {
+	Addr      string `json:"addr,omitempty"`
+	Mount     string `json:"mount,omitempty"`
+	Path      string `json:"path"`
+	Namespace string `json:"namespace,omitempty"`
+}
+
+// CloudCLISecret configures the cloud CLI secret provider. Each "{key}"
+// placeholder in Args is replaced with the requested secret name.
+type CloudCLISecret struct {
+	Command   string   `json:"command"`
+	Args      []string `json:"args,omitempty"`
+	JSONField string   `json:"json_field,omitempty"`
 }
 
 // Providers groups the realtime and batch provider definitions.
@@ -161,10 +222,18 @@ func LoadFile(path string) (*Config, error) {
 // field path. It does not apply defaults first, so omitted required fields are
 // reported as missing.
 func (c *Config) Validate() error {
-	if err := c.Providers.Realtime.validate("providers.realtime"); err != nil {
+	if err := c.validateRealProviders(); err != nil {
 		return err
 	}
-	if err := c.Providers.Batch.validate("providers.batch"); err != nil {
+	_, _, realRealtime := c.RealProviderFor(types.Realtime)
+	_, _, realBatch := c.RealProviderFor(types.Batch)
+	if err := c.Providers.Realtime.validate("providers.realtime", realRealtime); err != nil {
+		return err
+	}
+	if err := c.Providers.Batch.validate("providers.batch", realBatch); err != nil {
+		return err
+	}
+	if err := c.Secrets.validate(); err != nil {
 		return err
 	}
 	for name, tenant := range c.Tenants {
@@ -189,8 +258,14 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-func (p *Provider) validate(path string) error {
-	if p.Name == "" && len(p.Prices) == 0 && len(p.Latencies) == 0 {
+// validate checks one simulated provider section. When covered is true a
+// real vendor serves this mode, so the simulated section may be empty; when it
+// is present it is still validated in full.
+func (p *Provider) validate(path string, covered bool) error {
+	if len(p.Prices) == 0 && len(p.Latencies) == 0 {
+		if covered {
+			return nil
+		}
 		return fmt.Errorf("%w: %s is required", ErrInvalid, path)
 	}
 	if err := validatePrices(path+".prices", p.Prices); err != nil {
@@ -269,6 +344,103 @@ func (t *Tenant) validate(path string) error {
 	return nil
 }
 
+// realVendors lists the vendor names accepted under real_providers.
+var realVendors = map[string]bool{"openai": true, "anthropic": true, "gemini": true}
+
+func (c *Config) validateRealProviders() error {
+	if len(c.RealProviders) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(c.RealProviders))
+	for name := range c.RealProviders {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	claimed := make(map[string]string, len(names))
+	for _, name := range names {
+		spec := c.RealProviders[name]
+		path := "real_providers." + name
+		if !realVendors[name] {
+			return fmt.Errorf("%w: %s is not a supported vendor (openai, anthropic, gemini)", ErrInvalid, path)
+		}
+		if spec.APIKey == "" {
+			return fmt.Errorf("%w: %s.api_key is required and must name a secret", ErrInvalid, path)
+		}
+		mode := spec.Mode
+		if mode == "" {
+			mode = types.Realtime.String()
+		}
+		if mode != types.Realtime.String() && mode != types.Batch.String() {
+			return fmt.Errorf("%w: %s.mode=%q must be realtime or batch", ErrInvalid, path, spec.Mode)
+		}
+		if other, dup := claimed[mode]; dup {
+			return fmt.Errorf("%w: %s and %s both claim mode %s", ErrInvalid, "real_providers."+other, path, mode)
+		}
+		claimed[mode] = name
+		if spec.MaxTokens < 0 {
+			return fmt.Errorf("%w: %s.max_tokens=%d must be non-negative", ErrInvalid, path, spec.MaxTokens)
+		}
+		if spec.TimeoutMS < 0 {
+			return fmt.Errorf("%w: %s.timeout_ms=%d must be non-negative", ErrInvalid, path, spec.TimeoutMS)
+		}
+		for _, p := range []struct {
+			field string
+			value float64
+		}{
+			{"price_input_per_1m", spec.PriceInputPer1M},
+			{"price_output_per_1m", spec.PriceOutputPer1M},
+		} {
+			if math.IsNaN(p.value) || math.IsInf(p.value, 0) || p.value < 0 {
+				return fmt.Errorf("%w: %s.%s=%v must be non-negative", ErrInvalid, path, p.field, p.value)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Secrets) validate() error {
+	provider := s.Provider
+	if provider == "" {
+		provider = SecretProviderEnv
+	}
+	switch provider {
+	case SecretProviderEnv:
+		if s.File != "" {
+			return fmt.Errorf("%w: secrets.file is only valid when secrets.provider=file", ErrInvalid)
+		}
+		if s.Vault != nil {
+			return fmt.Errorf("%w: secrets.vault is only valid when secrets.provider=vault", ErrInvalid)
+		}
+		if s.CloudCLI != nil {
+			return fmt.Errorf("%w: secrets.cloudcli is only valid when secrets.provider=cloudcli", ErrInvalid)
+		}
+	case SecretProviderFile:
+		if s.File == "" {
+			return fmt.Errorf("%w: secrets.file is required when secrets.provider=file", ErrInvalid)
+		}
+		if s.Vault != nil || s.CloudCLI != nil {
+			return fmt.Errorf("%w: secrets.vault and secrets.cloudcli are not valid with provider=file", ErrInvalid)
+		}
+	case SecretProviderVault:
+		if s.Vault == nil || s.Vault.Path == "" {
+			return fmt.Errorf("%w: secrets.vault.path is required when secrets.provider=vault", ErrInvalid)
+		}
+		if s.File != "" || s.CloudCLI != nil {
+			return fmt.Errorf("%w: secrets.file and secrets.cloudcli are not valid with provider=vault", ErrInvalid)
+		}
+	case SecretProviderCloudCLI:
+		if s.CloudCLI == nil || s.CloudCLI.Command == "" {
+			return fmt.Errorf("%w: secrets.cloudcli.command is required when secrets.provider=cloudcli", ErrInvalid)
+		}
+		if s.File != "" || s.Vault != nil {
+			return fmt.Errorf("%w: secrets.file and secrets.vault are not valid with provider=cloudcli", ErrInvalid)
+		}
+	default:
+		return fmt.Errorf("%w: secrets.provider=%q must be env, file, vault or cloudcli", ErrInvalid, s.Provider)
+	}
+	return nil
+}
+
 func (g *Gateway) validate() error {
 	fields := []struct {
 		name  string
@@ -327,6 +499,47 @@ func (c *Config) Normalize() {
 	c.Gateway.defaults()
 	c.Timeouts.defaults()
 	c.Retries.defaults()
+	if c.Secrets.Provider == "" {
+		c.Secrets.Provider = SecretProviderEnv
+	}
+	for name, spec := range c.RealProviders {
+		if spec.Mode == "" {
+			spec.Mode = types.Realtime.String()
+		}
+		c.RealProviders[name] = spec
+	}
+}
+
+// RealProviderFor returns the vendor name and spec configured for mode, if
+// any. Vendors are visited in name order so the result is deterministic.
+func (c *Config) RealProviderFor(mode types.Mode) (string, RealProvider, bool) {
+	names := make([]string, 0, len(c.RealProviders))
+	for name := range c.RealProviders {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		spec := c.RealProviders[name]
+		if spec.Mode == "" {
+			spec.Mode = types.Realtime.String()
+		}
+		if spec.Mode == mode.String() {
+			return name, spec, true
+		}
+	}
+	return "", RealProvider{}, false
+}
+
+// ResolvedTimeout returns the per-call timeout for mode, preferring the
+// provider override and falling back to the mode timeout.
+func (r RealProvider) ResolvedTimeout(mode types.Mode, timeouts Timeouts) time.Duration {
+	if r.TimeoutMS > 0 {
+		return time.Duration(r.TimeoutMS) * time.Millisecond
+	}
+	if mode == types.Batch {
+		return timeouts.Batch()
+	}
+	return timeouts.Realtime()
 }
 
 func (g *Gateway) defaults() {

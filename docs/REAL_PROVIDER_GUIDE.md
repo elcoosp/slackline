@@ -79,6 +79,34 @@ The simulated provider remains the default in every test: point adapters at an
   labels. Use `internal/secrets` to resolve them from env/Vault/cloud secret
   managers.
 
+## Staging mode from configuration
+
+`deploy/staging` wires everything together: pass `-config config.json` (or set
+`SLACKLINE_CONFIG`) and `internal/bootstrap` builds a real adapter for every
+mode claimed in `real_providers`, resolving each `api_key` name through
+`secrets` (env, file, Vault, or cloud CLI). Modes without a real vendor stay
+simulated. API keys never appear in the config file, logs, or errors.
+
+```json
+{
+  "providers": {
+    "batch": {"name": "bt", "prices": [{"fraction": 1, "price": 0.01}], "latencies": [{"fraction": 1, "duration_ms": 10}]}
+  },
+  "real_providers": {
+    "openai": {"api_key": "OPENAI_API_KEY", "model": "gpt-4o-mini",
+      "price_input_per_1m": 0.15, "price_output_per_1m": 0.60}
+  },
+  "secrets": {"provider": "env", "prefix": "SLACKLINE_"}
+}
+```
+
+With that file and `SLACKLINE_OPENAI_API_KEY` set, `GET /readyz` pings the real
+adapter and reports `provider:...` per provider, `/metrics` serves gateway and
+adapter metrics from one shared registry, and gateway timeouts and body limits
+come from the document. Without `-config` the server runs the built-in
+simulated providers exactly as before. See `deploy/staging/slackline.real.example.json`
+and `docs/CONFIGURATION.md` for every field.
+
 ## Provider-specific notes
 
 | Vendor | Endpoint | Auth header | Usage fields | Stream framing |

@@ -1,5 +1,10 @@
-// Command staging runs a gateway configured with simulated providers, a
-// durable journal and OTLP trace export for the staging observability stack.
+// Command staging runs a gateway backed either by simulated providers or by
+// real vendor adapters, with a durable journal, a shared Prometheus metrics
+// registry and optional OTLP trace export for the staging observability stack.
+//
+// Pass -config (or SLACKLINE_CONFIG) to load a JSON configuration that selects
+// real providers and how their API keys are resolved. Without a configuration
+// the server runs simulated realtime and batch providers.
 package main
 
 import (
@@ -15,12 +20,15 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/elcoosp/slackline/internal/bootstrap"
 	"github.com/elcoosp/slackline/internal/clock"
+	"github.com/elcoosp/slackline/internal/config"
 	"github.com/elcoosp/slackline/internal/gateway"
 	"github.com/elcoosp/slackline/internal/journal"
+	"github.com/elcoosp/slackline/internal/metrics"
 	sotel "github.com/elcoosp/slackline/internal/otel"
 	"github.com/elcoosp/slackline/internal/policy"
-	"github.com/elcoosp/slackline/internal/provider"
+	"github.com/elcoosp/slackline/internal/secrets"
 	"github.com/elcoosp/slackline/internal/types"
 	"go.opentelemetry.io/otel"
 )
@@ -35,6 +43,7 @@ func main() {
 func run() error {
 	addr := flag.String("addr", envOr("SLACKLINE_ADDR", ":8080"), "listen address")
 	journalPath := flag.String("journal", envOr("SLACKLINE_JOURNAL", "journal.wal"), "journal WAL path")
+	configPath := flag.String("config", envOr("SLACKLINE_CONFIG", ""), "JSON configuration path; enables real providers")
 	serviceName := flag.String("service-name", envOr("OTEL_SERVICE_NAME", "slackline-staging"), "OTel service name")
 	otlpEndpoint := flag.String("otlp-endpoint", envOr("OTEL_EXPORTER_OTLP_ENDPOINT", ""), "OTLP HTTP endpoint (host:port or URL)")
 	flag.Parse()
@@ -65,41 +74,21 @@ func run() error {
 		}()
 	}
 
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		return err
+	}
 	clk := clock.NewReal()
-	rt, err := provider.NewSimulated(provider.Config{
-		Name: "rt",
-		Mode: types.Realtime,
-		Seed: 1,
-		Prices: []provider.PricePoint{
-			{Fraction: 1, Price: 0.05},
-		},
-		Latencies: []provider.LatencyPoint{
-			{Fraction: 0.5, Duration: 20 * time.Millisecond},
-			{Fraction: 0.95, Duration: 80 * time.Millisecond},
-			{Fraction: 1, Duration: 200 * time.Millisecond},
-		},
-	}, clk)
+	reg := metrics.NewRegistry()
+	set, err := bootstrap.Build(ctx, cfg, bootstrap.Options{
+		Clock:   clk,
+		Metrics: reg,
+		Audit:   logSecretAudit,
+	})
 	if err != nil {
 		return err
 	}
-	defer func() { _ = rt.Close() }()
-	bt, err := provider.NewSimulated(provider.Config{
-		Name: "bt",
-		Mode: types.Batch,
-		Seed: 2,
-		Prices: []provider.PricePoint{
-			{Fraction: 1, Price: 0.01},
-		},
-		Latencies: []provider.LatencyPoint{
-			{Fraction: 0.5, Duration: 200 * time.Millisecond},
-			{Fraction: 0.95, Duration: 500 * time.Millisecond},
-			{Fraction: 1, Duration: time.Second},
-		},
-	}, clk)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = bt.Close() }()
+	defer func() { _ = set.Close() }()
 
 	w, err := journal.Open(*journalPath, journal.Options{Clock: clk})
 	if err != nil {
@@ -107,14 +96,7 @@ func run() error {
 	}
 	defer func() { _ = w.Close() }()
 
-	gw, err := gateway.New(gateway.Config{
-		Policy:      policy.New(),
-		Providers:   map[types.Mode]provider.Provider{types.Realtime: rt, types.Batch: bt},
-		Journal:     w,
-		DecisionLog: sotel.NewDecideLog(4096),
-		Clock:       clk,
-		Estimates:   types.Estimates{RealtimeQ: 80 * time.Millisecond, BatchQ: 500 * time.Millisecond, Healthy: true},
-	})
+	gw, err := newGateway(cfg, set, w, clk, reg)
 	if err != nil {
 		return err
 	}
@@ -123,8 +105,83 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	log.Printf("slackline staging listening on %s (service %s)", ln.Addr(), *serviceName)
+	log.Printf("slackline staging listening on %s (service %s, realtime=%s, batch=%s)",
+		ln.Addr(), *serviceName, set.Descriptions[types.Realtime], set.Descriptions[types.Batch])
 	return gw.Serve(ctx, ln)
+}
+
+// newGateway wires the gateway with the configured HTTP limits, journal,
+// decision log and the shared metrics registry used by both gateway and
+// provider adapters.
+func newGateway(cfg *config.Config, set *bootstrap.Set, w *journal.Journal, clk clock.Clock, reg *metrics.Registry) (*gateway.Gateway, error) {
+	return gateway.New(gateway.Config{
+		Policy:            policy.New(),
+		Providers:         set.Providers,
+		Journal:           w,
+		DecisionLog:       sotel.NewDecideLog(4096),
+		Clock:             clk,
+		Estimates:         types.Estimates{RealtimeQ: 80 * time.Millisecond, BatchQ: 500 * time.Millisecond, Healthy: true},
+		MaxBodyBytes:      cfg.Gateway.MaxBodyBytes,
+		ReadHeaderTimeout: cfg.Gateway.ReadHeaderTimeout(),
+		ReadTimeout:       cfg.Gateway.ReadTimeout(),
+		WriteTimeout:      cfg.Gateway.WriteTimeout(),
+		IdleTimeout:       cfg.Gateway.IdleTimeout(),
+		ShutdownTimeout:   cfg.Gateway.ShutdownTimeout(),
+		Metrics:           reg,
+	})
+}
+
+// loadConfig reads the JSON configuration at path, or returns the built-in
+// simulated configuration when path is empty.
+func loadConfig(path string) (*config.Config, error) {
+	if strings.TrimSpace(path) != "" {
+		return config.LoadFile(path)
+	}
+	return defaultConfig(), nil
+}
+
+// defaultConfig mirrors the staging defaults: one simulated realtime provider
+// and one simulated batch provider.
+func defaultConfig() *config.Config {
+	cfg := &config.Config{
+		Providers: config.Providers{
+			Realtime: config.Provider{
+				Name: "rt",
+				Prices: []config.PricePoint{
+					{Fraction: 1, Price: 0.05},
+				},
+				Latencies: []config.LatencyPoint{
+					{Fraction: 0.5, DurationMS: 20},
+					{Fraction: 0.95, DurationMS: 80},
+					{Fraction: 1, DurationMS: 200},
+				},
+				Seed: 1,
+			},
+			Batch: config.Provider{
+				Name: "bt",
+				Prices: []config.PricePoint{
+					{Fraction: 1, Price: 0.01},
+				},
+				Latencies: []config.LatencyPoint{
+					{Fraction: 0.5, DurationMS: 200},
+					{Fraction: 0.95, DurationMS: 500},
+					{Fraction: 1, DurationMS: 1000},
+				},
+				Seed: 2,
+			},
+		},
+	}
+	cfg.Normalize()
+	return cfg
+}
+
+// logSecretAudit records value-free secret lookups: key name, source, outcome.
+func logSecretAudit(ev secrets.AccessEvent) {
+	if ev.OK {
+		log.Printf("secret lookup ok key=%s source=%s", ev.Key, ev.Source)
+		return
+	}
+	log.Printf("secret lookup failed key=%s source=%s reason=%s", ev.Key, ev.Source, ev.Reason)
 }
 
 func parseOTLPEndpoint(raw string) (string, error) {

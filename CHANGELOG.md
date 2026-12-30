@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [0.2.2] - 2026-12-30
+
+### Added
+
+- Real-provider configuration: `real_providers` selects OpenAI, Anthropic or
+  Gemini per gateway mode with model, base URL and per-million prices, and
+  `secrets` chooses how `api_key` names resolve (env, file, Vault KV v2, cloud
+  CLI). Validation rejects duplicate mode claims, unknown vendors, negative
+  prices and mismatched secret blocks; simulated provider blocks are optional
+  for modes a real vendor covers.
+- `internal/bootstrap`: builds one provider per mode from a validated config,
+  falling back to the simulated provider, resolving keys through
+  `internal/secrets` with value-free audit hooks, and applying configured
+  retries, timeouts and a default circuit breaker.
+- `deploy/staging` now accepts `-config` / `SLACKLINE_CONFIG`: real adapters
+  honour configured HTTP limits, share one metrics registry with the gateway,
+  and are probed by `/readyz` via `Ping`. Included
+  `deploy/staging/slackline.real.example.json`; without a config the server
+  keeps its built-in simulated providers.
+
 ## [0.2.1] - 2026-12-29
 
 ### Added
